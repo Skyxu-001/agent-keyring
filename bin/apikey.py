@@ -316,7 +316,7 @@ def cmd_add(rest):
         rest = rest[1:]
     if len(rest) != 1 or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", rest[0]):
         die("usage: apikey add [--prod] NAME (letters, digits and _ only)")
-    if not sys.stdin.isatty():
+    if not stream_is_console(sys.stdin):
         die("add only takes a value typed in a terminal (hidden), not from a pipe: an agent should not type secrets")
     name = rest[0]
     target = PROD_ENV_FILE if prod else ENV_FILE
