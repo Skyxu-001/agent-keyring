@@ -1,4 +1,4 @@
-# approve-prod
+# agent-keyring
 
 **Your AI coding agent can use your everyday API keys on its own. For production secrets, you type one line first.**
 

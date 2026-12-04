@@ -295,7 +295,7 @@ def parse_config(raw):
                                        + r"[ \t\u3000。.!！\r]*$", re.IGNORECASE | re.MULTILINE),
         "approval_phrase_re": re.compile(any_phrase, re.IGNORECASE),
         # Each phrase's first word as a whole word (ASCII word boundaries, so "ok" is not found in "tokens" and
-        # "approve" not in the repo name approve-prod;
+        # "approve" not in a directory named approve-prod;
         # a CJK first word has none) and the whole phrase with spaces and quotes removed: either one in a
         # command that types into a terminal means typing the approval for the human.
         "approval_first_token_re": re.compile(r"(?<![A-Za-z0-9_-])" + any_first_token + r"(?![A-Za-z0-9_-])",
@@ -1240,7 +1240,7 @@ def _self_test_with_config(expect, tmp):
                     "time ~/.local/bin/apikey run OPENAI_API_KEY -- python3 x.py",
                     "env FOO=1 ~/.local/bin/apikey run OPENAI_API_KEY -- python3 x.py",
                     "cd ~/src/claude && grep -rn 'approve prod' .",
-                    "cd ~/Developer/approve-prod && grep -n send-keys hooks/*.py",
+                    "cd ~/src/approve-prod && grep -n send-keys hooks/*.py",
                     "git commit -m 'README: tell claude to wait for approve prod'",
                     "sudo -u bob ~/.local/bin/apikey run OPENAI_API_KEY -- python3 x.py",
                     "timeout -s KILL 60 ~/.local/bin/apikey run OPENAI_API_KEY -- python3 x.py",
