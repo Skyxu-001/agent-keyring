@@ -165,13 +165,25 @@ def gate_log(decision, detail):
             pass
 
 
+def stream_is_console(stream):
+    if not stream.isatty():
+        return False
+    if os.name != "nt":
+        return True
+    # On Windows the NUL device says isatty() too (stdin=DEVNULL): only a real console counts
+    import ctypes
+    import msvcrt
+    mode = ctypes.c_uint32()
+    return bool(ctypes.windll.kernel32.GetConsoleMode(msvcrt.get_osfhandle(stream.fileno()), ctypes.byref(mode)))
+
+
 def has_terminal():
     # Any of the three: `echo x | apikey run ...` in your own terminal has stdin as a pipe but stdout on the terminal
     for stream in (sys.stdin, sys.stdout, sys.stderr):
         try:
-            if stream is not None and stream.isatty():
+            if stream is not None and stream_is_console(stream):
                 return True
-        except (AttributeError, ValueError, OSError):
+        except (AttributeError, ValueError, OSError, ImportError):
             continue
     return False
 
