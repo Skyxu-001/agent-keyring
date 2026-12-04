@@ -415,13 +415,31 @@ def existing_file_text(file_path):
         return ""
 
 
+def fully_resolved_path(path_text):
+    """The path with symlinks followed, also a symlink to a file that does not exist yet (Python 3.9 on Windows
+    does not follow those), and with the folder part in its long form (C:\\Users\\RUNNER~1 -> runneradmin: Windows
+    keeps a short name as written when the file is missing)."""
+    path = Path(path_text).expanduser()
+    for _ in range(40):
+        if not path.is_symlink():
+            break
+        link = os.readlink(path)
+        if link.startswith("\\\\?\\") and not link.startswith("\\\\?\\UNC\\"):
+            link = link[4:]
+        path = path.parent / link
+    path = path.resolve()
+    if not path.exists():
+        path = path.parent.resolve() / path.name
+    return path
+
+
 def resolved_key_dir_relation(path_text):
     """'inside' if the path resolves into ~/.config/apikey (or is it), 'ancestor' if it is a parent of it
     (a Grep there would read the keys), else None. Symlinks pointing into the folder count too."""
     if not path_text:
         return None
     try:
-        target = Path(path_text).expanduser().resolve()
+        target = fully_resolved_path(path_text)
         folder = key_dir().resolve()
     except (OSError, ValueError, RuntimeError):
         return None
@@ -438,7 +456,7 @@ def resolved_key_dir_relation(path_text):
 def resolved_name(path_text):
     """File name after following symlinks, lower case; "" if it cannot be resolved."""
     try:
-        return Path(path_text).expanduser().resolve().name.casefold() if path_text else ""
+        return fully_resolved_path(path_text).name.casefold() if path_text else ""
     except (OSError, ValueError, RuntimeError):
         return ""
 
