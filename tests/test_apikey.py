@@ -7,6 +7,7 @@ One test (RealDotenvxTest) uses the real dotenvx if it is installed, in a tempor
 """
 import json
 import os
+import re
 import select
 import shutil
 import subprocess
@@ -634,7 +635,20 @@ class HookTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout)
 
 
-@unittest.skipUnless(shutil.which("dotenvx"), "dotenvx is not installed")
+def installed_dotenvx_major():
+    """Major version of the dotenvx on PATH, or None (not installed, or no version number in its output)."""
+    path = shutil.which("dotenvx")
+    if not path:
+        return None
+    try:
+        out = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=60).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.search(r"(\d+)\.\d+", out)
+    return int(m.group(1)) if m else None
+
+
+@unittest.skipUnless((installed_dotenvx_major() or 0) >= 2, "dotenvx 2.x is not installed (README requires 2.x)")
 class RealDotenvxTest(unittest.TestCase):
     """init, encrypt and decrypt with the real dotenvx, all inside a temporary home."""
 

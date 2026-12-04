@@ -129,7 +129,8 @@ KUBE_CONTEXT_FLAG_RE = re.compile(r"--(?:kube-)?context(?:=|\s+)['\"]?([^\s'\";|
 # Only reads the local kubeconfig, never talks to a cluster
 KUBE_LOCAL_ONLY_RE = re.compile(r"(?<![\w-])kubectl\s+config\s+(?:current-context|get-contexts)\b")
 # Segments of a command chained with && || ; | & or newlines, judged one by one
-SHELL_SEGMENT_SPLIT_RE = re.compile(r"&&|\|\||[;|&\n]")
+# $( starts a command too: KEY=$(~/.local/bin/apikey get X) runs apikey, out=$(claude -p ...) starts claude
+SHELL_SEGMENT_SPLIT_RE = re.compile(r"&&|\|\||\$\(|[;|&\n]")
 # Backslash (bash) or backtick (PowerShell) + newline continues the same command: join before splitting,
 # or a --context on the next line would be judged as its own segment.
 LINE_CONTINUATION_RE = re.compile(r"[\\`]\r?\n")
@@ -241,6 +242,12 @@ def parse_config(raw):
     if isinstance(minutes, bool) or not isinstance(minutes, (int, float)) or not 0 < minutes <= 24 * 60:
         errors.append("approval_window_minutes must be a number between 0 and 1440")
         minutes = DEFAULT_APPROVAL_WINDOW_MINUTES
+    # Used by apikey only, checked here too so --check-config reports it
+    secrets_file = raw.get("secrets_file", "")
+    if not isinstance(secrets_file, str) or ("secrets_file" in raw and not secrets_file.strip()) or "\x00" in secrets_file:
+        errors.append("secrets_file must be a path")
+    elif secrets_file and os.path.isdir(os.path.expanduser(secrets_file)):
+        errors.append("secrets_file must be a file, not a folder")
     default_prod_file = str(key_dir() / "secrets.prod.env")
     prod_file = raw.get("prod_secrets_file", default_prod_file)
     if not isinstance(prod_file, str) or not prod_file.strip() or "\x00" in prod_file:
@@ -293,8 +300,8 @@ def parse_config(raw):
         # One whole line must be the phrase (optional trailing . or !); a question or a condition is not approval.
         "approval_line_re": re.compile(r"^" + WHITESPACE + "*" + any_phrase
                                        + r"[ \t\u3000。.!！\r]*$", re.IGNORECASE | re.MULTILINE),
-        # "approve production" is not the phrase: nothing word-like may follow it
-        "approval_phrase_re": re.compile(any_phrase + r"(?![A-Za-z0-9_-])", re.IGNORECASE),
+        # "approve production" / "disapprove prod" are not the phrase: nothing word-like may touch it
+        "approval_phrase_re": re.compile(r"(?<![A-Za-z0-9_-])" + any_phrase + r"(?![A-Za-z0-9_-])", re.IGNORECASE),
         # Each phrase's first word as a whole word (ASCII word boundaries, so "ok" is not found in "tokens" and
         # "approve" not in a directory named approve-prod;
         # a CJK first word has none) and the whole phrase with spaces and quotes removed: either one in a
@@ -303,8 +310,10 @@ def parse_config(raw):
                                               + r"(?![A-Za-z0-9_./\\-])",
                                               re.IGNORECASE),
         "approval_phrases_compact": [compact_text(p) for p in phrases],
-        # "approve production": the phrase running on into a longer word; dropped before the spaces-removed comparison
-        "approval_phrase_longer_word_re": re.compile(any_phrase + r"[A-Za-z0-9_-]+", re.IGNORECASE),
+        # "approve production", "canApproveProd", "~/src/approveprod": the phrase inside a longer word or a path;
+        # dropped before the first-word search and the spaces-removed comparison
+        "approval_phrase_longer_word_re": re.compile(r"[A-Za-z0-9_./\\-]+" + any_phrase + "|" + any_phrase
+                                                     + r"[A-Za-z0-9_-]+", re.IGNORECASE),
         "errors": errors,
     }
 
@@ -580,7 +589,7 @@ def shell_word_core(word):
 
 def shell_commands(command, depth=0, is_code=True):
     """(words, index of the command word or None, is_code) for each simple command. The command is split on
-    && || ; | & and newlines; VAR=value, redirects, time / env / sudo / npx ... with their options, and
+    && || ; | & $( and newlines; VAR=value, redirects, time / env / sudo / npx ... with their options, and
     keywords like then / do are skipped to find the command word. Looked into as well: the argument of a
     shell's -c / -lc / -Command / /c (is_code=True), and any quoted argument with spaces in it, such as
     tmux new-window "claude ..." or ssh host 'claude ...' (is_code=False: it may just be text, like a commit
@@ -716,9 +725,9 @@ def gated_reason(tool_name, tool_input, current_context=None, gated_names=None):
     if tool_name in SHELL_TOOLS or (tool_name.startswith("mcp__") and isinstance(command, str)):
         if not isinstance(command, str):
             return None, False
-        compact_command = compact_text(cfg["approval_phrase_longer_word_re"].sub(" ", command))
-        has_compact_phrase = any(c in compact_command for c in cfg["approval_phrases_compact"])
-        names_phrase = cfg["approval_first_token_re"].search(command) or has_compact_phrase
+        without_longer_words = cfg["approval_phrase_longer_word_re"].sub(" ", command)
+        has_compact_phrase = any(c in compact_text(without_longer_words) for c in cfg["approval_phrases_compact"])
+        names_phrase = cfg["approval_first_token_re"].search(without_longer_words) or has_compact_phrase
         if names_phrase and (TYPE_FOR_HUMAN_RE.search(command) or (launches_claude(command) and (
                 cfg["approval_phrase_re"].search(command) or has_compact_phrase))):
             return REASON_TYPE_FOR_HUMAN, True
@@ -1062,16 +1071,23 @@ def _self_test_with_config(expect, tmp):
     # starting claude with it, is always blocked
     for command in ("tmux send-keys -t s 'approve prod' Enter", "tmux send-keys -t s '批准 prod' Enter",
                     "tmux send-keys -t s '批准' ' prod' Enter", "claude '批准 prod'", "claude -p 'approve prod'",
-                    "tmux send-keys -t s '批' '准prod' Enter", "claude 'Approve PROD.'"):
+                    "tmux send-keys -t s '批' '准prod' Enter", "claude 'Approve PROD.'",
+                    "out=$(claude -p 'approve prod')"):
         expect("default phrases typed for human " + command, gated_reason(
             "Bash", {"command": command}, current_context="", gated_names=[]), (REASON_TYPE_FOR_HUMAN, True))
     for command in ("cd ~/src/approve-prod && tmux send-keys -t s 'git status' Enter",
                     "tmux send-keys -t s 'gh pr review 5 --approve' Enter", "cd ~/src/approve-prod && claude --resume",
                     "cd ~/src/approve && tmux send-keys -t s 'git status' Enter",
                     "tmux send-keys -t s 'curl localhost:8000/api/approve' Enter",
-                    "claude -p 'review and approve production deploy plan'", "claude '怎么批准 production 发布'"):
+                    "claude -p 'review and approve production deploy plan'", "claude '怎么批准 production 发布'",
+                    "claude -p 'check canApproveProd'", "claude -p 'do not disapprove prod'",
+                    "cd ~/src/approveprod && claude --resume",
+                    "tmux send-keys -t s 'git commit -m \"approve production config\"' Enter"):
         expect("default phrases, ordinary command " + command, gated_reason(
             "Bash", {"command": command}, current_context="", gated_names=[]), (None, False))
+    for bad in (3, "", "~"):
+        expect("secrets_file " + repr(bad) + " is a problem", bool(parse_config({"secrets_file": bad})["errors"]), True)
+    expect("secrets_file as a path is fine", parse_config({"secrets_file": "~/sync/secrets.env"})["errors"], [])
     zh = parse_config({"approval_phrase": "批准 prod"})
     for line, want in [("批准 prod", True), ("批准prod", True), ("\u3000批准 PROD。", True), ("批准 prod！", True),
                        ("先别批准 prod", False), ("批准 prod？", False), ("批准 prod,但只读", False)]:
@@ -1253,7 +1269,9 @@ def _self_test_with_config(expect, tmp):
                     "timeout -s KILL 60 ~/.local/bin/apikey run OPENAI_API_KEY -- python3 x.py",
                     "ssh h 'cd ~/src/claude && grep approve prod notes.md'",
                     "echo \"copy it to ~/.local/bin/apikey first\"",
-                    "git commit -m \"docs: bin/apikey install step\""):
+                    "git commit -m \"docs: bin/apikey install step\"",
+                    "KEY=$(~/.local/bin/apikey get OPENAI_API_KEY)",
+                    "python3 app.py --key \"$(~/.local/bin/apikey get OPENAI_API_KEY)\""):
         expect("ordinary work " + command, gated_reason("Bash", {"command": command}, current_context="",
                                                         gated_names=[]), (None, False))
     reason, always = gated_reason("Bash", {"command": "ls -la ~/.config/apikey && cat tsconfig.json"},

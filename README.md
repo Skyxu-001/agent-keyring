@@ -180,8 +180,12 @@ logged commands are masked; secret names are kept, so you can see what was used.
   `npx` / `time`, after `then` / `do`, inside `bash -c "..."` or a quoted argument such as
   `tmux new-window "claude ..."`), and as a bare `claude` word anywhere in the command (`ssh host claude ...`),
   not every way a program can be started. The other side of this: a commit message or `echo` text in which a
-  line or a `;` / `&&` / `|` part starts with `claude` and also contains the phrase is blocked too, even when
-  approved. Write such a message to a file and use `git commit -F`.
+  line or a `;` / `&&` / `|` part starts with `claude` (also after a `-` list marker or a word like `if` /
+  `then` / `time`) and also contains the phrase is blocked too, even when approved. Write such a message to a
+  file and use `git commit -F`.
+- **Typing into a terminal** (`tmux send-keys`, `osascript ... keystroke`, ...) is blocked whenever the text
+  contains the phrase's first word on its own (`approve`, `批准`), even without `prod`: the rest could follow in
+  the next call. `approve production` or a path like `~/src/approve` does not count.
 - **Paths relative to a `cd`.** `cd ~/.config && tar cf k.tar apikey` or `cd ~/.local/bin && sed -i ... apikey`
   is not recognised. (`apikey/config.json` and `./apikey/...` as words are, so in a project of your own with an
   `apikey/` folder at its top, shell commands naming those files need approval.)
