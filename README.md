@@ -122,6 +122,7 @@ You reply with a line that says only:
 approve prod
 ```
 
+`批准 prod` works too, out of the box; set your own phrases in the config.
 "approve prod?", "don't approve prod" or "approve prod after I see the SQL" do not count. The approval
 covers this session (and its subagents) for 30 minutes. Messages from other sessions never count.
 
@@ -136,7 +137,7 @@ Optional, in `~/.config/apikey/config.json` (the hook protects this file too):
 {
   "secrets_file": "~/.config/apikey/secrets.env",
   "prod_secrets_file": "~/.config/apikey/secrets.prod.env",
-  "approval_phrase": "approve prod",
+  "approval_phrase": ["approve prod", "批准 prod"],
   "approval_window_minutes": 30,
   "kube_prod_context_pattern": "prod",
   "blocked_command_patterns": [
@@ -149,7 +150,7 @@ Optional, in `~/.config/apikey/config.json` (the hook protects this file too):
 |---|---|---|
 | `secrets_file` | `~/.config/apikey/secrets.env` | everyday secrets (dotenvx) |
 | `prod_secrets_file` | `~/.config/apikey/secrets.prod.env` | production secrets; every name in it is gated |
-| `approval_phrase` | `approve prod` | any phrase, in any language (`批准 prod` works); at least 4 characters (spaces not counted), so a stray "ok" never counts |
+| `approval_phrase` | `approve prod` and `批准 prod` | one phrase or a list of phrases, in any language; any of them approves. Each needs at least 4 characters (spaces not counted), so a stray "ok" never counts |
 | `approval_window_minutes` | `30` | how long one approval lasts (at most 1440) |
 | `kube_prod_context_pattern` | `prod` | regex for production kubectl / helm contexts, tried on the whole command and on each word; only `null` turns the Kubernetes check off |
 | `blocked_command_patterns` | none | extra regexes that count as production (hostnames, cloud CLI calls), tried on the whole command and on each `&&` / `;` / `\|` segment |

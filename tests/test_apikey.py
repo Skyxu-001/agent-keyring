@@ -435,6 +435,12 @@ class ProdApprovalTest(unittest.TestCase):
         self.h.approve(minutes_ago=2, text="批准 prod")
         self.assertEqual(self.run_prod().returncode, 0)
 
+    def test_default_accepts_either_phrase(self):
+        r = self.run_prod()
+        self.assertIn('"approve prod" or "批准 prod"', r.stderr)
+        self.h.approve(minutes_ago=2, text="批准 prod")
+        self.assertEqual(self.run_prod().returncode, 0)
+
     def test_messages_not_typed_by_the_human_are_not_approval(self):
         # note="human" puts "human" in the raw line, so the hook's byte filter passes it to the origin check
         for kind in ("peer", "task-notification", "coordinator"):
