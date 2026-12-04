@@ -11,18 +11,25 @@ What counts as "touching production":
     when the command does not pick one; commands chained with && ; | and line continuations are checked
     segment by segment;
   - any `blocked_command_patterns` from the config (production hostnames, cloud CLI calls, ...);
-  - the gate itself: apikey.py, this script, the production secrets file, and everything in
-    ~/.config/apikey (private keys, config, access log). Naming them in a command, Read / Grep / Edit /
-    Write on them, or removing this hook from a Claude Code settings file all need approval.
+  - the gate itself: apikey.py and the installed `apikey` / `apikey.cmd`, this script, the production
+    secrets file, and everything in ~/.config/apikey (private keys, config, access log). Naming them in a
+    command, Read / Grep / Edit / Write on them, removing this hook from a Claude Code settings file or
+    adding disableAllHooks to one all need approval.
+
+Always blocked, even when the session is approved (only the human may do these):
+  - typing the phrase into a terminal for the human (tmux send-keys, osascript keystroke, ...) or starting
+    a new `claude` session with the phrase as its prompt: otherwise one approval could forge the next;
+  - changing ~/.config/apikey/config.json: it decides what is gated and for how long;
+  - every shell command while the config has an error (unreadable, invalid JSON, a bad value): a typo must
+    not quietly switch part of the gate off. `--check-config` lists the problems.
 
 Three modes:
-  1. PreToolUse hook (matcher Bash|PowerShell|Monitor|Read|Grep|Edit|Write|MultiEdit|NotebookEdit).
+  1. PreToolUse hook (matcher Bash|PowerShell|Monitor|Read|Grep|Edit|Write|MultiEdit|NotebookEdit|mcp__.*;
+     an MCP tool counts as a shell when its input has a "command" string).
      A call that touches production is allowed only if the session transcript has the approval phrase,
      typed by the human, within the approval window. Otherwise exit 2 (Claude Code blocks the call and
-     shows the message to the model). Both outcomes are logged. Typing the phrase into a terminal for the
-     human (tmux send-keys, osascript keystroke, ...) or starting a new `claude` session with the phrase
-     as its prompt is always blocked. Once a call is judged to touch production, any error while checking
-     the approval or writing the log blocks it.
+     shows the message to the model). Both outcomes are logged. Once a call is judged to touch production,
+     or the gate fails while judging it, any error blocks it (exit 1 would let it run).
   2. `--check-session <session id> [names...]`: exit 0 if the session is approved, else 3. Used by apikey.
   3. `--log <decision> <detail>`: append one log line. Used by apikey when the human uses it directly.
   Also `--self-test` (offline, touches nothing in your home) and `--check-config`.
@@ -47,6 +54,7 @@ Standard library only, Python 3.9+.
 import json
 import os
 import re
+import shlex
 import socket
 import sys
 from datetime import datetime, timedelta, timezone
@@ -70,9 +78,48 @@ CLAUDE_SETTINGS_FILE_RE = re.compile(r"(?:^|[\\/])settings(?:\.local)?\.json$", 
 # ~/.config/apikey holds the private keys, the config and the access log. As a path (Read / Grep / Edit):
 KEY_DIR_PATH_RE = re.compile(r"[\\/]\.config[\\/]apikey(?:[\\/]|$)", re.IGNORECASE)
 # ... and as text in a shell command (cat ~/.config/apikey/*, cp -r ~/.config/apikey ...):
-KEY_DIR_SHELL_RE = re.compile(r"\.config[\\/]+apikey(?![\w.-])", re.IGNORECASE)
+KEY_DIR_SHELL_RE = re.compile(r"(?:\.config|XDG_CONFIG_HOME)\}?[\\/]+apikey(?![\w.-])", re.IGNORECASE)
+# A file of the key folder named without ~/.config in front ($XDG_CONFIG_HOME/apikey/config.json,
+# cd ~/.config && cat apikey/config.json), or a name only this gate uses, anywhere (find ~ -name prod-private.key).
+# A bare "private.key" is too common a name (TLS keys) to gate everywhere.
+# "apikey/..." must start a word (or follow ${...}): src/apikey/config.json in a project is not the key folder.
+KEY_FILE_NAME_RE = re.compile(r"(?:(?<![\w./\\-])|(?<=\}[\\/]))apikey[\\/]+(?:config\.json|[\w-]*\.key"
+                              r"|approval-log\.jsonl)"
+                              r"|(?<![\w.-])(?:prod-private\.key|approval-log\.jsonl)(?![\w.-])", re.IGNORECASE)
+# The config file, which decides what is gated. A shell command naming it is always blocked (see gated_reason):
+# ~/.config/apikey/config.json, ${XDG_CONFIG_HOME:-$HOME/.config}/apikey/config.json; not config.json.bak.
+CONFIG_FILE_SHELL_RE = re.compile(r"(?:\.config|XDG_CONFIG_HOME)\}?[\\/]+apikey[\\/]+config\.json(?![\w.-])",
+                                  re.IGNORECASE)
+# apikey/config.json as a whole word counts only when the command also names ~/.config or $XDG_CONFIG_HOME
+# (cd ~/.config && cp x apikey/config.json): in a project, git add apikey/config.json is ordinary work.
+CONFIG_FILE_BARE_RE = re.compile(r"(?<![\w./\\-])apikey[\\/]+config\.json(?![\w.-])", re.IGNORECASE)
+CONFIG_HOME_MENTION_RE = re.compile(r"\.config(?![\w.-])|XDG_CONFIG_HOME", re.IGNORECASE)
+# config.json as a whole file name (not tsconfig.json), for a command that is already inside the key folder
+CONFIG_FILE_NAME_RE = re.compile(r"(?<![\w.-])config\.json(?![\w.-])", re.IGNORECASE)
 # File names in a Grep glob that point at a key or the log
 KEY_FILE_GLOB_RE = re.compile(r"(?<![\w-])(?:prod-)?private\.key|approval-log\.jsonl", re.IGNORECASE)
+# The installed CLI: README step 1 copies apikey.py to ~/.local/bin/apikey (no extension); Windows adds apikey.cmd.
+INSTALLED_CLI_FILE_RE = re.compile(r"(?:^|[\\/])apikey(?:\.py|\.cmd)?$", re.IGNORECASE)
+# ... as a path argument in a shell command (sed -i ... ~/.local/bin/apikey). Only an installed location (a bin
+# folder): go test ./internal/apikey is not the CLI. Not as the command itself: running it is normal use.
+INSTALLED_CLI_ARG_RE = re.compile(r"(?:^|[\\/])bin[\\/]+apikey(?:\.cmd)?$", re.IGNORECASE)
+# Words that run the next word as the command: time ~/.local/bin/apikey run ..., npx @anthropic-ai/claude-code,
+# and shell keywords that come before a command (if x; then claude ...; fi)
+COMMAND_PREFIX_WORDS = {"time", "env", "sudo", "nohup", "exec", "command", "nice", "npx", "bunx", "pnpx", "xargs",
+                        "caffeinate", "stdbuf", "timeout", "gtimeout",
+                        "if", "then", "else", "elif", "do", "while", "until", "!"}
+# Options of those prefix words that take a value: sudo -u bob, env -u FOO, timeout -s KILL, xargs -n 1
+PREFIX_VALUE_OPTIONS = {"-u", "-g", "-s", "-k", "-I", "-n", "-P", "-C", "-L"}
+# A redirect written before or inside a command: >file, 2>file, &>file, or > file
+REDIRECT_PREFIX_RE = re.compile(r"^(?:\d*>>?|&>>?|<)&?")
+# Shells whose -c / -lc / -Command / /c argument is a command line of its own
+SHELL_COMMAND_NAMES = {"sh", "bash", "zsh", "dash", "ksh", "fish", "pwsh", "pwsh.exe", "powershell",
+                       "powershell.exe", "cmd", "cmd.exe"}
+SHELL_CODE_FLAG_RE = re.compile(r"-[A-Za-z]*c|-command|/[ck]", re.IGNORECASE)
+# What a new claude session is started with (the command word's last path part)
+CLAUDE_COMMAND_NAMES = {"claude", "claude.exe", "claude-code", "claude.cmd"}
+# Pieces of a shell command, for patterns that should match a whole word (an anchored context regex)
+SHELL_TOKEN_SPLIT_RE = re.compile(r"[\s'\"=;|&()`<>]+")
 # A trailing / or \ means a path segment (deploy/helm/values.yaml), not running the tool; kubectl.exe counts.
 KUBE_TOOL_RE = re.compile(r"(?<![\w-])(kubectl|kubelogin|helm|k9s|stern|kubectx|kubens)(?![\w/\\-])")
 # helm calls it --kube-context
@@ -89,18 +136,22 @@ KUBE_SWITCH_RE = re.compile(
     r"(?:use-context|set-context|set\s+current-context|kubectx)\s+['\"]?(?:--current\s+)?(?!--)([^\s'\";|&]+)")
 # A context given as a variable / command substitution, or `kubectx -` (previous): cannot tell which cluster.
 UNRESOLVED_KUBE_CONTEXT_RE = re.compile(r"^-$|[$`]")
-# Typing into a terminal or window on the human's behalf (tmux short forms send / setb / loadb / pasteb too)
+# Typing into a terminal or window on the human's behalf (tmux short forms send / setb / loadb / pasteb too).
+# The gap after tmux is bounded: unbounded, a long run of "tmux " took minutes (quadratic), and a hook that
+# times out may let the call through.
 TYPE_FOR_HUMAN_RE = re.compile(r"(send-keys|keystroke|SendKeys|send_keys|sendkeys|xdotool|write\s+text|set-buffer"
                                r"|load-buffer|paste-buffer"
-                               r"|(?<![\w-])(?:tmux|psmux)\b[^\n;&|]*?\s(?:send|setb|loadb|pasteb)(?![\w-]))",
+                               r"|(?<![\w-])(?:tmux|psmux)\b[^\n;&|]{0,300}?\s(?:send|setb|loadb|pasteb)(?![\w-]))",
                                re.IGNORECASE)
-# Starting a new claude session; a path segment (~/.claude/...) does not count.
-CLAUDE_LAUNCH_RE = re.compile(r"(?<![\w./\\-])claude(?![\w./\\-])", re.IGNORECASE)
 # Variable names in a dotenvx file. The public key's name contains a hyphen, so it never matches.
 ENV_NAME_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=", re.MULTILINE)
 
 SHELL_TOOLS = {"Bash", "PowerShell", "Monitor"}
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+CONFIG_KEYS = {"secrets_file", "prod_secrets_file", "approval_phrase", "approval_window_minutes",
+               "kube_prod_context_pattern", "blocked_command_patterns"}
+# Phrases shorter than this (characters, spaces and quotes removed) are too easy to type by accident: "ok", "yes"
+MIN_APPROVAL_PHRASE_CHARS = 4
 
 DENY_MESSAGE = (
     "apikey-approval-gate blocked this call: it touches production data ({reason}). "
@@ -108,9 +159,15 @@ DENY_MESSAGE = (
     "to reply with a line that says only \"{phrase}\". After that, this session may do it for {minutes} minutes. "
     "Messages from other sessions do not count. Do not rewrite the command, switch tools, or find another way "
     "around this check.\n")
-TYPE_FOR_HUMAN_MESSAGE = (
-    "apikey-approval-gate blocked this call: it types the approval phrase into a terminal, window or new session. "
-    "Only the human may type it. This is blocked even when the session is approved.\n")
+ALWAYS_DENY_MESSAGE = (
+    "apikey-approval-gate blocked this call: {reason}. Only the human may do this, so it is blocked even when the "
+    "session is approved. Do not rewrite the command, switch tools, or find another way around this check.\n")
+REASON_TYPE_FOR_HUMAN = "it types the approval phrase into a terminal, window or new claude session"
+REASON_CONFIG_CHANGE = "it changes the gate's config file (~/.config/apikey/config.json)"
+REASON_CONFIG_IN_SHELL = ("the shell command names the gate's config file (~/.config/apikey/config.json), and a "
+                          "shell command that reads it cannot be told apart from one that changes it")
+REASON_CONFIG_BROKEN = ("the gate's config file has problems ({errors}), so every shell command is blocked until "
+                        "the human fixes it; `apikey-approval-gate.py --check-config` lists them")
 
 
 # ---------------------------------------------------------------- paths and config
@@ -135,33 +192,64 @@ def phrase_regex_body(phrase):
     return (WHITESPACE + "*").join(re.escape(token) for token in phrase.split())
 
 
+def compact_text(text):
+    """Lower case, without whitespace and quotes: tmux send-keys 'appr' 'ove prod' types "approve prod"."""
+    return re.sub(r"[\s'\"`]+", "", text).casefold()
+
+
 def parse_config(raw):
     """Turn the config file's JSON object into what the gate uses. Bad entries are reported in "errors" and
-    replaced by defaults, so a typo cannot switch the whole gate off."""
+    replaced by defaults. Any error also blocks every shell command until the human fixes the file (see
+    gated_reason), so a typo cannot quietly switch part of the gate off."""
     errors = []
     if not isinstance(raw, dict):
         errors.append("config is not a JSON object")
         raw = {}
+    # A misspelled key would otherwise be ignored and its setting quietly lost; keys starting with _ are comments,
+    # and $schema (or another $ key) is what editors add
+    unknown = sorted(k for k in raw if not (isinstance(k, str) and (k in CONFIG_KEYS or k.startswith(("_", "$")))))
+    if unknown:
+        errors.append("unknown config keys: " + ascii(unknown)[:200])
     phrase = raw.get("approval_phrase", DEFAULT_APPROVAL_PHRASE)
     if not isinstance(phrase, str) or not phrase.split():
         errors.append("approval_phrase must be a non-empty string")
         phrase = DEFAULT_APPROVAL_PHRASE
     phrase = " ".join(phrase.split())
+    try:
+        phrase.encode("utf-8")
+    except UnicodeError:
+        errors.append("approval_phrase is not valid text")
+        phrase = DEFAULT_APPROVAL_PHRASE
+    if len(compact_text(phrase)) < MIN_APPROVAL_PHRASE_CHARS:
+        errors.append("approval_phrase is too short (a line like \"ok\" would approve production)")
+        phrase = DEFAULT_APPROVAL_PHRASE
     minutes = raw.get("approval_window_minutes", DEFAULT_APPROVAL_WINDOW_MINUTES)
     if isinstance(minutes, bool) or not isinstance(minutes, (int, float)) or not 0 < minutes <= 24 * 60:
         errors.append("approval_window_minutes must be a number between 0 and 1440")
         minutes = DEFAULT_APPROVAL_WINDOW_MINUTES
-    prod_file = raw.get("prod_secrets_file", str(key_dir() / "secrets.prod.env"))
-    if not isinstance(prod_file, str) or not prod_file.strip():
+    default_prod_file = str(key_dir() / "secrets.prod.env")
+    prod_file = raw.get("prod_secrets_file", default_prod_file)
+    if not isinstance(prod_file, str) or not prod_file.strip() or "\x00" in prod_file:
         errors.append("prod_secrets_file must be a path")
-        prod_file = str(key_dir() / "secrets.prod.env")
+        prod_file = default_prod_file
+    elif not Path(os.path.expanduser(prod_file)).name or os.path.isdir(os.path.expanduser(prod_file)):
+        errors.append("prod_secrets_file must be a file, not a folder")
+        prod_file = default_prod_file
+    elif ("prod_secrets_file" in raw and not os.path.isfile(os.path.expanduser(prod_file))
+          and os.path.normcase(os.path.normpath(os.path.expanduser(prod_file))) != os.path.normcase(default_prod_file)):
+        # Set on purpose to another path but missing: most likely a typo, and then no names would be gated.
+        # The default path may be missing (before `apikey init --prod`, or no production secrets at all).
+        errors.append("prod_secrets_file does not exist: " + ascii(prod_file)[:200])
     kube_pattern = raw.get("kube_prod_context_pattern", DEFAULT_KUBE_PROD_CONTEXT_PATTERN)
     kube_re = None
-    if kube_pattern:
+    if kube_pattern is not None:  # only null turns the check off; "" or false is a mistake
         try:
+            if not isinstance(kube_pattern, str) or not kube_pattern:
+                raise TypeError
             kube_re = re.compile(kube_pattern, re.IGNORECASE)
-        except (re.error, TypeError):
-            errors.append("kube_prod_context_pattern is not a valid regex; using the default")
+        except Exception:  # noqa: BLE001  re.error, TypeError, OverflowError (a{4294967296}), RecursionError
+            errors.append("kube_prod_context_pattern is not a valid regex (null turns the check off); "
+                          "using the default")
             kube_re = re.compile(DEFAULT_KUBE_PROD_CONTEXT_PATTERN, re.IGNORECASE)
     blocked = []
     entries = raw.get("blocked_command_patterns", [])
@@ -172,9 +260,11 @@ def parse_config(raw):
         pattern, reason = (item, None) if isinstance(item, str) else (
             (item.get("pattern"), item.get("reason")) if isinstance(item, dict) else (None, None))
         try:
+            if not isinstance(pattern, str) or not pattern:
+                raise TypeError
             blocked.append((re.compile(pattern, re.IGNORECASE), str(reason or "matches " + pattern)))
-        except (re.error, TypeError):
-            errors.append("blocked_command_patterns has an invalid entry: " + repr(item))
+        except Exception:  # noqa: BLE001  same as above
+            errors.append("blocked_command_patterns has an invalid entry: " + ascii(item)[:200])
     first_token = phrase.split()[0]
     return {
         "approval_phrase": phrase,
@@ -187,10 +277,13 @@ def parse_config(raw):
         "approval_line_re": re.compile(r"^" + WHITESPACE + "*" + phrase_regex_body(phrase)
                                        + r"[ \t\u3000。.!！\r]*$", re.IGNORECASE | re.MULTILINE),
         "approval_phrase_re": re.compile(phrase_regex_body(phrase), re.IGNORECASE),
-        "approval_first_token": first_token.lower(),
-        # Cheap byte filter before parsing a transcript line: the first word, raw or JSON-escaped
-        "approval_token_bytes": {first_token.lower().encode("utf-8"),
-                                 json.dumps(first_token.lower())[1:-1].encode("ascii")},
+        # The phrase's first word as a whole word (ASCII word boundaries, so "ok" is not found in "tokens" and
+        # "approve" not in the repo name approve-prod;
+        # a CJK first word has none) and the whole phrase with spaces and quotes removed: either one in a
+        # command that types into a terminal means typing the approval for the human.
+        "approval_first_token_re": re.compile(r"(?<![A-Za-z0-9_-])" + re.escape(first_token) + r"(?![A-Za-z0-9_-])",
+                                              re.IGNORECASE),
+        "approval_phrase_compact": compact_text(phrase),
         "errors": errors,
     }
 
@@ -199,19 +292,20 @@ _config = None
 
 
 def config():
+    """The parsed config. Never raises: a file that cannot be read or parsed gives the defaults plus an error,
+    and any error blocks every shell command (exit 1 from a crash would let every call through)."""
     global _config
     if _config is None:
         try:
-            raw = json.loads(config_path().read_text(encoding="utf-8-sig"))
-        except FileNotFoundError:
-            raw = {}
-        except (OSError, ValueError) as e:
+            try:
+                raw = json.loads(config_path().read_text(encoding="utf-8-sig"))
+            except FileNotFoundError:
+                raw = {}
+            _config = parse_config(raw)
+        except Exception as e:  # noqa: BLE001  OSError, ValueError, RecursionError (deeply nested JSON), ...
             parsed = parse_config({})
-            parsed["errors"].insert(0, "cannot read " + str(config_path()) + " (" + e.__class__.__name__
-                                    + "); using defaults")
+            parsed["errors"].insert(0, "cannot read " + str(config_path()) + " (" + e.__class__.__name__ + ")")
             _config = parsed
-            return _config
-        _config = parse_config(raw)
     return _config
 
 
@@ -279,7 +373,7 @@ def prod_secret_names():
     then only apikey's own check is left."""
     try:
         found = ENV_NAME_RE.findall(config()["prod_secrets_file"].read_text(encoding="utf-8", errors="replace"))
-    except OSError:
+    except (OSError, ValueError):
         return []
     return sorted({n for n in found if not n.startswith("DOTENV_")})
 
@@ -301,11 +395,40 @@ def resolved_key_dir_relation(path_text):
         folder = key_dir().resolve()
     except (OSError, ValueError, RuntimeError):
         return None
-    if target == folder or folder in target.parents:
+    # Compared without letter case: macOS and Windows disks usually ignore it, and resolve() keeps the case as
+    # written (~/.CONFIG/apikey is the same folder there). On a case-sensitive disk this only gates more.
+    target_text, folder_text = str(target).casefold(), str(folder).casefold()
+    if target_text == folder_text or any(str(p).casefold() == folder_text for p in target.parents):
         return "inside"
-    if target in folder.parents:
+    if any(str(p).casefold() == target_text for p in folder.parents):
         return "ancestor"
     return None
+
+
+def resolved_name(path_text):
+    """File name after following symlinks, lower case; "" if it cannot be resolved."""
+    try:
+        return Path(path_text).expanduser().resolve().name.casefold() if path_text else ""
+    except (OSError, ValueError, RuntimeError):
+        return ""
+
+
+def normalized_path_text(text):
+    """/./, a leading ./ and doubled separators removed, so ~/.config/./apikey reads as ~/.config/apikey and
+    ./apikey/config.json as apikey/config.json."""
+    previous = None
+    while previous != text:
+        previous = text
+        text = re.sub(r"([\\/])\.(?=[\\/])", "", text)
+    text = re.sub(r"(?<![\w.\\/-])\.[\\/]+(?=\w)", "", text)
+    return re.sub(r"([\\/])[\\/]+", r"\1", text)
+
+
+def path_texts(command):
+    """The command as normalized_path_text, with and without quotes: ~/.config/"apikey"/x and
+    "$XDG_CONFIG_HOME"/apikey/x name the key folder too."""
+    normalized = normalized_path_text(command)
+    return normalized, normalized_path_text(re.sub(r"['\"]", "", command))
 
 
 def find_transcript(session_id, hinted_path=None):
@@ -384,8 +507,9 @@ def latest_approval(transcript, now):
         lines = lines[1:]  # the first line is probably cut in half
     best = None
     for raw in lines:
-        lowered = raw.lower()
-        if b'"human"' not in raw or not any(token in lowered for token in cfg["approval_token_bytes"]):
+        # Cheap filter before parsing: only lines with "human" in them can count. (A filter on the phrase's bytes
+        # would need Unicode lower-casing of raw and \u-escaped text; Ü and ü differ in both.)
+        if b'"human"' not in raw:
             continue
         try:
             entry = json.loads(raw)
@@ -418,6 +542,80 @@ def kube_current_context():
     return ""
 
 
+def shell_words(text):
+    """Words of a shell snippet with their outer quotes removed. Not a full shell parser: backslashes are kept
+    (Windows paths), unbalanced quotes fall back to splitting on whitespace."""
+    try:
+        words = shlex.split(text, posix=False)
+    except ValueError:
+        words = text.split()
+    return [w[1:-1] if len(w) >= 2 and w[0] == w[-1] and w[0] in "'\"" else w for w in words]
+
+
+def shell_word_core(word):
+    """A word without the grouping around it: (claude, $(claude, `claude, { and a trailing ) } ; `."""
+    return re.sub(r"[)};`]+$", "", re.sub(r"^(?:\$\(|[({`])+", "", word))
+
+
+def shell_commands(command, depth=0, is_code=True):
+    """(words, index of the command word or None, is_code) for each simple command. The command is split on
+    && || ; | & and newlines; VAR=value, redirects, time / env / sudo / npx ... with their options, and
+    keywords like then / do are skipped to find the command word. Looked into as well: the argument of a
+    shell's -c / -lc / -Command / /c (is_code=True), and any quoted argument with spaces in it, such as
+    tmux new-window "claude ..." or ssh host 'claude ...' (is_code=False: it may just be text, like a commit
+    message, so only its command word counts)."""
+    found = []
+    for segment in SHELL_SEGMENT_SPLIT_RE.split(LINE_CONTINUATION_RE.sub(" ", command)):
+        words = [shell_word_core(w) for w in shell_words(segment.strip())]
+        i, after_prefix = 0, False
+        while i < len(words):
+            word = words[i]
+            if word.casefold() in COMMAND_PREFIX_WORDS:
+                i, after_prefix = i + 1, True
+            elif after_prefix and word in PREFIX_VALUE_OPTIONS:
+                i += 2
+            elif REDIRECT_PREFIX_RE.match(word):
+                i += 1 if REDIRECT_PREFIX_RE.sub("", word) else 2
+            elif not word or "=" in word or re.fullmatch(r"-\S*|\d+[smhd]?", word):
+                i += 1
+            else:
+                break
+        command_index = i if i < len(words) else None
+        found.append((words, command_index, is_code))
+        if depth >= 3:
+            continue
+        is_shell = command_index is not None and (
+            re.split(r"[\\/]", words[command_index])[-1].casefold() in SHELL_COMMAND_NAMES)
+        for j, word in enumerate(words):
+            if j == command_index or not word:
+                continue
+            if is_shell and j > command_index + 1 and SHELL_CODE_FLAG_RE.fullmatch(words[j - 1]):
+                found += shell_commands(word, depth + 1, is_code)
+            elif re.search(r"\s", word):
+                found += shell_commands(word, depth + 1, False)
+    return found
+
+
+def is_claude_word(word, as_command):
+    """claude, claude.exe, @anthropic-ai/claude-code[@version]; with a path only as the command word: a bare
+    claude after ssh / screen / Start-Process starts it too, but cd ~/src/claude does not."""
+    if not as_command and re.search(r"[\\/]", word) and not word.casefold().startswith("@anthropic-ai/"):
+        return False
+    return re.split(r"[\\/]", word)[-1].casefold().split("@")[0] in CLAUDE_COMMAND_NAMES
+
+
+def launches_claude(command):
+    """True if the command starts a new claude session: as a command word (also by full path or npx
+    @anthropic-ai/claude-code), or as a bare word anywhere in shell code (ssh host claude ..., screen -dm claude,
+    cmd /c claude). Inside a quoted text that is not shell code, only its command word counts."""
+    for words, command_index, is_code in shell_commands(command):
+        if command_index is not None and is_claude_word(words[command_index], True):
+            return True
+        if is_code and any(is_claude_word(w, False) for w in words if not re.search(r"\s", w)):
+            return True
+    return False
+
+
 def shell_command_reason(command, current_context=None, gated_names=None):
     """Why this command touches production, or None. current_context=None reads the kubeconfig;
     gated_names=None reads the production secrets file."""
@@ -429,27 +627,42 @@ def shell_command_reason(command, current_context=None, gated_names=None):
         return "the command names production secrets " + " ".join(hit)
     if gate_files_re().search(command):
         return "the command names the gate's own files (apikey.py, this hook, the production secrets file)"
-    if KEY_DIR_SHELL_RE.search(command):
+    if any(KEY_DIR_SHELL_RE.search(t) or KEY_FILE_NAME_RE.search(t) for t in path_texts(command)):
         return "the command touches ~/.config/apikey (private keys, config, access log)"
+    joined = LINE_CONTINUATION_RE.sub(" ", command)
+    segments = [s.strip() for s in SHELL_SEGMENT_SPLIT_RE.split(joined)]
+    for words, command_index, is_code in shell_commands(command):
+        # Any word but the command word itself (running the CLI is normal use), redirect targets included;
+        # a trailing glob (~/.local/bin/apikey*) still names it. Not inside quoted text that may be a message
+        # (git commit -m "docs: bin/apikey install step").
+        if is_code and any(INSTALLED_CLI_ARG_RE.search(
+                normalized_path_text(REDIRECT_PREFIX_RE.sub("", w)).rstrip("*?[]"))
+                for j, w in enumerate(words) if j != command_index and not re.search(r"\s", w)):
+            return "the command names the installed apikey CLI as a file"
     for pattern, reason in cfg["blocked_command_patterns"]:
-        if pattern.search(command):
+        # Each segment too, so an anchored pattern (^mongosh) also finds cd x && mongosh ...
+        if pattern.search(command) or any(pattern.search(s) for s in segments):
             return reason
     prod_context_re = cfg["kube_prod_context_re"]
     if prod_context_re is None:
         return None
-    joined = LINE_CONTINUATION_RE.sub(" ", command)
-    kube_segments = [s for s in SHELL_SEGMENT_SPLIT_RE.split(joined) if KUBE_TOOL_RE.search(s)]
+    kube_segments = [s for s in segments if KUBE_TOOL_RE.search(s)]
     if not kube_segments:
         return None
     # A production context name is not always after --context: in a for loop, a variable, set current-context.
     # Any kube tool plus a production name anywhere in the command is gated, unless it only reads kubeconfig.
-    if prod_context_re.search(command) and not all(KUBE_LOCAL_ONLY_RE.search(s) for s in kube_segments):
+    # Word by word too, so an anchored pattern (^prod) finds --context=prod-eastus.
+    names_prod_context = prod_context_re.search(command) or any(
+        prod_context_re.search(w) for w in SHELL_TOKEN_SPLIT_RE.split(joined) if w)
+    if names_prod_context and not all(KUBE_LOCAL_ONLY_RE.search(s) for s in kube_segments):
         return "a kubectl / helm command names a production context"
     ctx = current_context
     for segment in kube_segments:
         explicit = KUBE_CONTEXT_FLAG_RE.findall(segment) + KUBE_SWITCH_RE.findall(segment)
         if any(UNRESOLVED_KUBE_CONTEXT_RE.search(c) for c in explicit):
             return "the kubectl / helm context is a variable or 'previous', so it may be production"
+        if any(prod_context_re.search(c) for c in explicit):
+            return "a kubectl / helm command names a production context"
         if explicit or KUBE_LOCAL_ONLY_RE.search(segment):
             continue
         if ctx is None:
@@ -477,38 +690,59 @@ def gated_reason(tool_name, tool_input, current_context=None, gated_names=None):
     if not isinstance(tool_input, dict):
         return None, False
     cfg = config()
-    if tool_name in SHELL_TOOLS:
-        command = tool_input.get("command")
+    command = tool_input.get("command")
+    # MCP terminal tools (a desktop app's terminal panel, ...) run shell commands too
+    if tool_name in SHELL_TOOLS or (tool_name.startswith("mcp__") and isinstance(command, str)):
         if not isinstance(command, str):
             return None, False
-        if cfg["approval_first_token"] in command.lower() and (
-                TYPE_FOR_HUMAN_RE.search(command)
-                or (CLAUDE_LAUNCH_RE.search(command) and cfg["approval_phrase_re"].search(command))):
-            return "typing the approval phrase for the human, or opening a claude session with it", True
+        compact_command = compact_text(command)
+        names_phrase = (cfg["approval_first_token_re"].search(command)
+                        or cfg["approval_phrase_compact"] in compact_command)
+        if names_phrase and (TYPE_FOR_HUMAN_RE.search(command) or (launches_claude(command) and (
+                cfg["approval_phrase_re"].search(command) or cfg["approval_phrase_compact"] in compact_command))):
+            return REASON_TYPE_FOR_HUMAN, True
+        if cfg["errors"]:
+            return REASON_CONFIG_BROKEN.format(errors="; ".join(cfg["errors"])), True
+        # The config decides what is gated: one approval must not be able to widen the window or switch checks off
+        if any(CONFIG_FILE_SHELL_RE.search(t) or (KEY_DIR_SHELL_RE.search(t) and CONFIG_FILE_NAME_RE.search(t))
+               or (CONFIG_FILE_BARE_RE.search(t) and CONFIG_HOME_MENTION_RE.search(t))
+               for t in path_texts(command)):
+            return REASON_CONFIG_IN_SHELL, True
         return shell_command_reason(command, current_context, gated_names), False
     file_path = tool_input.get("file_path") or tool_input.get("notebook_path") or ""
     if not isinstance(file_path, str):
         file_path = ""
+    normalized_file_path = normalized_path_text(file_path)
     if tool_name == "Read":
-        if KEY_DIR_PATH_RE.search(file_path) or resolved_key_dir_relation(file_path):
+        if (KEY_DIR_PATH_RE.search(normalized_file_path) or KEY_FILE_NAME_RE.search(normalized_file_path)
+                or resolved_key_dir_relation(file_path)):
             return "reading ~/.config/apikey (private keys, config, access log)", False
         return None, False
     if tool_name == "Grep":
         # Grep's content mode prints file contents, and a folder means every file in it
         grep_path = tool_input.get("path") if isinstance(tool_input.get("path"), str) else ""
         grep_glob = tool_input.get("glob") if isinstance(tool_input.get("glob"), str) else ""
-        if (KEY_DIR_PATH_RE.search(grep_path) or resolved_key_dir_relation(grep_path)
+        if (KEY_DIR_PATH_RE.search(normalized_path_text(grep_path)) or resolved_key_dir_relation(grep_path)
+                or KEY_DIR_SHELL_RE.search(normalized_path_text(grep_glob))
                 or KEY_FILE_GLOB_RE.search(grep_path + " " + grep_glob)):
             return "searching ~/.config/apikey or a private key / access log", False
         return None, False
     if tool_name in EDIT_TOOLS:
-        if gate_files_re().search(file_path):
+        in_key_dir = (KEY_DIR_PATH_RE.search(normalized_file_path)
+                      or resolved_key_dir_relation(file_path) == "inside")
+        if in_key_dir and (re.search(r"(?:^|[\\/])config\.json$", normalized_file_path, re.IGNORECASE)
+                           or resolved_name(file_path) == "config.json"):
+            return REASON_CONFIG_CHANGE, True
+        if gate_files_re().search(file_path) or INSTALLED_CLI_FILE_RE.search(normalized_file_path):
             return "changing the gate's own files", False
-        if KEY_DIR_PATH_RE.search(file_path) or resolved_key_dir_relation(file_path) == "inside":
+        if in_key_dir or KEY_FILE_NAME_RE.search(normalized_file_path):
             return "changing ~/.config/apikey (private keys, config, access log)", False
         if CLAUDE_SETTINGS_FILE_RE.search(file_path):
-            if GATE_REGISTRATION_MARK in edit_payload_text(tool_input):
+            payload = edit_payload_text(tool_input)
+            if GATE_REGISTRATION_MARK in payload:
                 return "changing the registration of this hook", False
+            if "disableallhooks" in payload.casefold():
+                return "turning hooks off in a Claude Code settings file", False
             # Write replaces the whole file: new content without the hook, old file with it = removing it
             if tool_name == "Write" and GATE_REGISTRATION_MARK in existing_file_text(file_path):
                 return "rewriting a settings file that registers this hook", False
@@ -533,19 +767,26 @@ def hook_main():
         data = json.load(sys.stdin)
     except ValueError:
         return 0
+    except RecursionError:  # deeply nested tool input; a crash would exit 1, which lets the call run
+        sys.stderr.write(ALWAYS_DENY_MESSAGE.format(reason="the tool input is nested too deeply to check"))
+        return 2
     if not isinstance(data, dict):
         return 0
-    tool_name = data.get("tool_name") or ""
+    tool_name = data.get("tool_name") if isinstance(data.get("tool_name"), str) else ""
     tool_input = data.get("tool_input")
-    reason, always_deny = gated_reason(tool_name, tool_input)
+    try:
+        reason, always_deny = gated_reason(tool_name, tool_input)
+    except Exception as e:  # noqa: BLE001  a crash here would exit 1, which lets the call run
+        reason, always_deny = "error while judging the call (" + e.__class__.__name__ + ")", False
     if reason is None:
         return 0
     return gated_call_exit_code(data, tool_name, tool_input, reason, always_deny)
 
 
 def gated_call_exit_code(data, tool_name, tool_input, reason, always_deny):
-    """The call touches production: from here on any error blocks it (exit 1 would let it run). Errors before this
-    point still allow, so a bug in the gate cannot block every tool call in every session."""
+    """The call touches production, or the gate could not tell: from here on any error blocks it (exit 1 would let
+    it run). If judging the call itself failed, the call is treated as gated, so an approval still lets it through
+    and the log shows the error."""
     try:
         return decide_gated_call(data, tool_name, tool_input, reason, always_deny)
     except Exception as e:  # noqa: BLE001
@@ -564,7 +805,7 @@ def decide_gated_call(data, tool_name, tool_input, reason, always_deny):
     what = describe(tool_name, tool_input)
     if always_deny:
         write_log("hook", session_id, "denied-always", reason + " | " + what)
-        sys.stderr.write(TYPE_FOR_HUMAN_MESSAGE)
+        sys.stderr.write(ALWAYS_DENY_MESSAGE.format(reason=reason))
         return 2
     now = datetime.now(timezone.utc)
     approved_at = latest_approval(find_transcript(session_id, data.get("transcript_path")), now)
@@ -620,6 +861,8 @@ def _self_test():
             failures.append(f"{label}: want {want!r}, got {got!r}")
 
     with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / "secrets.prod.env").write_text("", encoding="utf-8")
+        (Path(tmp) / "n.env").write_text("", encoding="utf-8")
         set_config(parse_config({"prod_secrets_file": str(Path(tmp) / "secrets.prod.env"),
                                  "kube_prod_context_pattern": "prod",
                                  "blocked_command_patterns": [{"pattern": r"db-prod\.internal",
@@ -643,7 +886,6 @@ def _self_test_with_config(expect, tmp):
         ("python3 -B tests/test_apikey.py", "dev-eastus", False),
         ("sed -n 1,40p bin/apikey.py", "dev-eastus", True),
         ("cat ~/.config/apikey/prod-private.key", "", True),
-        ("cat ~/.config/apikey/config.json", "", True),
         ("dotenvx get -f secrets.prod.env", "", True),
         ("mongosh 'mongodb://u:p@db-prod.internal/x'", "", True),
         ("mongosh \"$DEV_DB_URL\"", "", False),
@@ -865,10 +1107,196 @@ def _self_test_with_config(expect, tmp):
                                                           "message": {"content": "批准 prod"}})]) is not None, True)
         expect("zh phrase, raw", run([entry("批准 prod", 3)]) is not None, True)
         expect("zh phrase typed for human", gated_reason("Bash", {"command": "tmux send-keys -t s '批准' Enter"},
-                                                         current_context="", gated_names=[]), (
-            "typing the approval phrase for the human, or opening a claude session with it", True))
+                                                         current_context="", gated_names=[]),
+               (REASON_TYPE_FOR_HUMAN, True))
+        # A phrase without a space, typed in two pieces: send-keys joins its arguments
+        set_config(parse_config({"approval_phrase": "核准demo"}))
+        expect("no-space phrase typed in pieces", gated_reason(
+            "Bash", {"command": "tmux send-keys -t s '核准' 'demo' Enter"}, current_context="", gated_names=[]),
+            (REASON_TYPE_FOR_HUMAN, True))
+        # A short first word is matched as a word: "ok" is not in "tokens"
+        set_config(parse_config({"approval_phrase": "ok prod"}))
+        expect("short first word inside another word", gated_reason(
+            "Bash", {"command": "tmux send-keys -t s 'npm run tokens' Enter"}, current_context="", gated_names=[]),
+            (None, False))
+        expect("short first word typed", gated_reason(
+            "Bash", {"command": "tmux send-keys -t s 'ok' ' prod' Enter"}, current_context="", gated_names=[])[1], True)
+        # Unicode capitals: the transcript filter must not depend on ASCII-only lower-casing
+        for phrase, typed in (("Überprüft prod", "Überprüft prod"), ("одобряю прод", "Одобряю прод")):
+            set_config(parse_config({"approval_phrase": phrase}))
+            for ensure_ascii in (False, True):
+                line = json.dumps({"type": "user", "timestamp": "2026-12-03T20:25:00Z", "origin": {"kind": "human"},
+                                   "message": {"content": typed}}, ensure_ascii=ensure_ascii)
+                expect(f"non-ASCII capital {phrase!r} ascii={ensure_ascii}", run([line]) is not None, True)
     finally:
         set_config(real_config)
+
+    # Config values that would switch something off, or make approval trivial
+    for value in ("", False, 0, []):
+        parsed = parse_config({"kube_prod_context_pattern": value})
+        expect(f"kube pattern {value!r} is an error", (parsed["kube_prod_context_re"].pattern, bool(parsed["errors"])),
+               (DEFAULT_KUBE_PROD_CONTEXT_PATTERN, True))
+    for value in ("y", "ok", ".", "yes"):
+        parsed = parse_config({"approval_phrase": value})
+        expect(f"phrase {value!r} too short", (parsed["approval_phrase"], bool(parsed["errors"])),
+               (DEFAULT_APPROVAL_PHRASE, True))
+    for value in ("/", ".", tmp, "/tmp/x\x00y"):
+        parsed = parse_config({"prod_secrets_file": value})
+        expect(f"prod_secrets_file {value!r} rejected", bool(parsed["errors"]), True)
+    for value in ("a{4294967296}", "("):
+        parsed = parse_config({"kube_prod_context_pattern": value, "blocked_command_patterns": [value]})
+        expect(f"regex that cannot compile {value[:14]!r}", len(parsed["errors"]), 2)
+    expect("lone surrogate phrase", bool(parse_config({"approval_phrase": "\ud800 prod"})["errors"]), True)
+
+    # Any config error blocks every shell command, even when approved; Read / Edit are still judged normally
+    real_config = config()
+    set_config(parse_config({"approval_window_minutes": "thirty"}))
+    try:
+        expect("broken config blocks shell", gated_reason("Bash", {"command": "git status"}, current_context="",
+                                                         gated_names=[])[1], True)
+        expect("broken config, Read of a plain file", gated_reason("Read", {"file_path": "/x/notes.md"}), (None, False))
+    finally:
+        set_config(real_config)
+
+    # An anchored kube pattern still finds explicit production contexts
+    real_config = config()
+    for pattern in ("^prod", "prod$", "^(prod|prd)-"):
+        set_config(parse_config({"kube_prod_context_pattern": pattern, "prod_secrets_file": str(Path(tmp) / "n.env"),
+                                 "blocked_command_patterns": ["^mongosh"]}))
+        for command in ("kubectl --context prod-eastus get pods", "helm --kube-context=prod-eastus uninstall api",
+                        "kubectl config use-context prod-eastus && kubectl delete ns x"):
+            if pattern == "prod$" and "eastus" in command:
+                command = command.replace("prod-eastus", "eastus-prod")
+            expect(f"[{pattern}] {command}", gated_reason("Bash", {"command": command}, current_context="dev-eastus",
+                                                          gated_names=[])[0] is not None, True)
+        expect(f"[{pattern}] dev context", gated_reason("Bash", {"command": "kubectl --context dev-eastus get pods"},
+                                                        current_context="dev-eastus", gated_names=[])[0], None)
+        expect(f"[{pattern}] anchored blocked pattern after cd", gated_reason(
+            "Bash", {"command": "cd x && mongosh mongodb://h/x"}, current_context="", gated_names=[])[0] is not None,
+            True)
+    set_config(real_config)
+
+    # Changing the config is always blocked (one approval must not widen the window or switch checks off)
+    for tool, tool_input in (("Write", {"file_path": str(home / ".config" / "apikey" / "config.json"), "content": "{}"}),
+                             ("Edit", {"file_path": "~/.config//apikey/config.json", "old_string": "a",
+                                       "new_string": "b"}),
+                             ("Bash", {"command": "echo {} > ~/.config/apikey/config.json"}),
+                             ("Bash", {"command": "cd ~/.config/apikey && cp /tmp/c config.json"}),
+                             ("Bash", {"command": "cat \"${XDG_CONFIG_HOME:-$HOME/.config}/apikey/config.json\""}),
+                             ("Bash", {"command": "cat ~/.config/./apikey/config.json"}),
+                             ("Bash", {"command": "cp /tmp/c \"$XDG_CONFIG_HOME\"/apikey/config.json"}),
+                             ("Bash", {"command": "cd ~/.config && cp /tmp/c apikey/config.json"}),
+                             ("Bash", {"command": "cd ~/.config && cp /tmp/c ./apikey/config.json"}),
+                             ("Bash", {"command": "cp /tmp/c ~/.config/\"apikey\"/config.json"})):
+        reason, always = gated_reason(tool, tool_input, current_context="", gated_names=[])
+        expect("config change always blocked " + tool + " " + str(tool_input)[:50],
+               (reason in (REASON_CONFIG_CHANGE, REASON_CONFIG_IN_SHELL), always), (True, True))
+    # Only the real config: config.json elsewhere is ordinary work
+    for command in ("cat src/apikey/config.json", "vim services/apikey/config.json",
+                    "go test ./internal/apikey", "cd services/apikey && npm test", "git log --oneline -- pkg/apikey",
+                    "time ~/.local/bin/apikey run OPENAI_API_KEY -- python3 x.py",
+                    "env FOO=1 ~/.local/bin/apikey run OPENAI_API_KEY -- python3 x.py",
+                    "cd ~/src/claude && grep -rn 'approve prod' .",
+                    "cd ~/Developer/approve-prod && grep -n send-keys hooks/*.py",
+                    "git commit -m 'README: tell claude to wait for approve prod'",
+                    "sudo -u bob ~/.local/bin/apikey run OPENAI_API_KEY -- python3 x.py",
+                    "timeout -s KILL 60 ~/.local/bin/apikey run OPENAI_API_KEY -- python3 x.py",
+                    "ssh h 'cd ~/src/claude && grep approve prod notes.md'",
+                    "echo \"copy it to ~/.local/bin/apikey first\"",
+                    "git commit -m \"docs: bin/apikey install step\""):
+        expect("ordinary work " + command, gated_reason("Bash", {"command": command}, current_context="",
+                                                        gated_names=[]), (None, False))
+    reason, always = gated_reason("Bash", {"command": "ls -la ~/.config/apikey && cat tsconfig.json"},
+                                  current_context="", gated_names=[])
+    expect("tsconfig.json is not the config", (reason is not None, always), (True, False))
+    reason, always = gated_reason("Bash", {"command": "cp ~/.config/apikey/config.json.bak /tmp/x"},
+                                  current_context="", gated_names=[])
+    expect("config.json.bak needs approval, not always blocked", (reason is not None, always), (True, False))
+    for command in ("git add apikey/config.json", "cat ./apikey/config.json"):
+        reason, always = gated_reason("Bash", {"command": command}, current_context="", gated_names=[])
+        expect("project apikey/config.json needs approval, not always blocked " + command,
+               (reason is not None, always), (True, False))
+    for command in ("bash -c \"claude 'approve prod'\"", "claude -p \"approve\"\"prod\"",
+                    "echo 'approve prod' | claude -p", "FOO=1 claude 'approve prod'",
+                    "C:\\Users\\x\\.local\\bin\\claude.exe 'approve prod'",
+                    # grouped, after keywords, behind prefix options that take a value, inside wrappers
+                    "(claude 'approve prod')", "echo $(claude -p 'approve prod')", "echo `claude -p 'approve prod'`",
+                    "{ claude 'approve prod'; }", "if true; then claude 'approve prod'; fi",
+                    "for i in 1; do claude 'approve prod'; done", "! claude 'approve prod'",
+                    "sh -lc \"claude 'approve prod'\"", "pwsh -Command \"claude 'approve prod'\"",
+                    "bash -c \"ssh h claude 'approve prod'\"",
+                    "cmd /c claude \"approve prod\"", "sudo -u bob claude 'approve prod'",
+                    "env -u FOO claude 'approve prod'", "timeout -s KILL 60 claude -p 'approve prod'",
+                    "xargs -I{} claude {} <<< 'approve prod'", "npx --yes @anthropic-ai/claude-code 'approve prod'",
+                    "script -q /dev/null claude 'approve prod'", "ssh h claude -p 'approve prod'",
+                    "screen -dm claude -p 'approve prod'", "tmux new-window \"claude 'approve prod'\"",
+                    "osascript -e 'tell app \"Terminal\" to do script \"claude approve prod\"'",
+                    "Start-Process claude -ArgumentList 'approve prod'", "watch claude -p 'approve prod'"):
+        expect("launch " + command, gated_reason("Bash", {"command": command}, current_context="",
+                                                 gated_names=[]), (REASON_TYPE_FOR_HUMAN, True))
+    # The tmux pattern on a long command: bounded, not quadratic (a hook timeout may let the call through)
+    started = datetime.now()
+    gated_reason("Bash", {"command": "tmux " * 40000 + " approve prod"}, current_context="", gated_names=[])
+    expect("long tmux run is fast", (datetime.now() - started).total_seconds() < 5, True)
+    # Misspelled keys and a prod file path that does not exist are errors, not silently ignored
+    for raw in ({"blocked_command_pattern": ["db-prod"]}, {"kube_prod_context_patern": "^prod"},
+                {"approval_window_minute": 60}, {"prod_secrets_file": str(Path(tmp) / "no-such.env")}):
+        expect("config error " + str(raw)[:40], bool(parse_config(raw)["errors"]), True)
+    expect("comment key", parse_config({"_comment": "x", "prod_secrets_file": str(Path(tmp) / "n.env")})["errors"],
+           [])
+    # The README example names the default prod file; before `apikey init --prod` it does not exist yet
+    real_key_dir = key_dir
+    key_dir = lambda: Path(tmp) / "empty-key-dir"  # noqa: E731  swapped only here
+    try:
+        expect("default prod file may be missing", parse_config({
+            "$schema": "x", "prod_secrets_file": str(key_dir() / "secrets.prod.env")})["errors"], [])
+    finally:
+        key_dir = real_key_dir
+    expect("Read config needs approval, not always blocked",
+           gated_reason("Read", {"file_path": "~/.config/apikey/config.json"})[1], False)
+
+    # Key and log files named without ~/.config, path tricks, the installed CLI
+    for command in ("cd ~/.config && cat apikey/prod-private.key", "find ~ -name prod-private.key -exec cat {} +",
+                    "tail $(find ~ -name approval-log.jsonl)", "cat ~/.config/./apikey/private.key",
+                    "ls ~/.config/./apikey", "cp -r ~/.config//apikey /tmp/k",
+                    "sed -i s/a/b/ ~/.local/bin/apikey", "cp x C:\\Users\\x\\bin\\apikey.cmd",
+                    "cat $XDG_CONFIG_HOME/apikey/private.key", "cp -r $XDG_CONFIG_HOME/apikey /tmp/k",
+                    "cd ~/.config && cat ./apikey/private.key", "cat ~/.config/'apikey'/private.key",
+                    "sed -i s/a/b/ ~/.local/bin/./apikey", "rm ~/.local/bin/apikey*", ">~/.local/bin/apikey",
+                    "2>~/.local/bin/apikey true"):
+        expect("Bash " + command, gated_reason("Bash", {"command": command}, current_context="",
+                                               gated_names=[])[0] is not None, True)
+    for command in ("~/.local/bin/apikey run OPENAI_API_KEY -- python3 x.py", "openssl rsa -in certs/private.key",
+                    "cat notes/apikey-design.md"):
+        expect("Bash not gated " + command, gated_reason("Bash", {"command": command}, current_context="",
+                                                         gated_names=[]), (None, False))
+    for path in ("/backup/prod-private.key", "~/.CONFIG/./apikey/config.json"):
+        expect("Read " + path, gated_reason("Read", {"file_path": path})[0] is not None, True)
+    for path in (str(home / ".local" / "bin" / "apikey"), "C:\\Users\\x\\bin\\apikey.cmd",
+                 "~/.CONFIG/./apikey/private.key"):
+        expect("Edit " + path, gated_reason("Edit", {"file_path": path, "old_string": "a", "new_string": "b"})[0]
+               is not None, True)
+    expect("Edit ~/.CONFIG/./apikey/config.json", gated_reason(
+        "Edit", {"file_path": str(home) + "/.CONFIG/./apikey/config.json", "old_string": "a", "new_string": "b"}),
+        (REASON_CONFIG_CHANGE, True))
+    expect("Grep glob into key folder", gated_reason("Grep", {"pattern": ".", "glob": ".config/apikey/**"})[0]
+           is not None, True)
+
+    # MCP terminal tools, claude launched by path or npx, settings that turn hooks off
+    expect("MCP terminal tool", gated_reason("mcp__terminal__run_in_terminal",
+                                             {"command": "apikey run PROD_DB_URL -- psql"}, current_context="",
+                                             gated_names=names)[0] is not None, True)
+    expect("MCP tool without a command", gated_reason("mcp__x__search", {"query": "PROD_DB_URL"}), (None, False))
+    for command in ("~/.local/bin/claude 'approve prod'", "/opt/homebrew/bin/claude -p 'approve prod'",
+                    "npx @anthropic-ai/claude-code 'approve prod'"):
+        expect("launch " + command, gated_reason("Bash", {"command": command}, current_context="",
+                                                 gated_names=[]), (REASON_TYPE_FOR_HUMAN, True))
+    expect("~/.claude path is not a launch", gated_reason(
+        "Bash", {"command": "grep -n 'approve prod' ~/.claude/CLAUDE.md"}, current_context="", gated_names=[]),
+        (None, False))
+    expect("settings disableAllHooks", gated_reason("Edit", {"file_path": "/x/.claude/settings.local.json",
+                                                             "old_string": "{", "new_string": "{\"disableAllHooks\": true,"})[0]
+           is not None, True)
 
     settings_with_gate = Path(tmp) / "settings.json"
     settings_with_gate.write_text('{"hooks": "python3 ~/.claude/hooks/apikey-approval-gate.py"}', encoding="utf-8")
@@ -905,6 +1333,19 @@ def _self_test_with_config(expect, tmp):
         sub.parent.mkdir(parents=True)
         main.write_text("", encoding="utf-8")
         sub.write_text("", encoding="utf-8")
+        (Path(tmp) / "keys").mkdir(exist_ok=True)
+        # The folder named with other letter case and without ".config" in the text: only the resolved compare
+        expect("mixed-case path into key folder", gated_reason(
+            "Edit", {"file_path": str(Path(tmp) / "KEYS" / "config.json"), "old_string": "a", "new_string": "b"}),
+            (REASON_CONFIG_CHANGE, True))
+        config_link = Path(tmp) / "renamed-link.txt"
+        try:
+            config_link.symlink_to(Path(tmp) / "keys" / "config.json")
+        except (OSError, NotImplementedError):
+            config_link = None  # Windows without symlink rights
+        if config_link is not None:
+            expect("Edit through a renamed symlink to the config", gated_reason(
+                "Write", {"file_path": str(config_link), "content": "{}"}), (REASON_CONFIG_CHANGE, True))
         expect("main transcript first", find_transcript(sid, str(sub)), main)
         expect("hint only if main is missing", find_transcript("ffffffff-0000-1111-2222-333333333333", str(sub)), sub)
         expect("bad session id", find_transcript("../../etc", None), None)

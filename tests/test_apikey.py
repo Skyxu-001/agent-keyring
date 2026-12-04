@@ -562,6 +562,55 @@ class HookTest(unittest.TestCase):
                      ("Bash", {"command": "echo {} > ~/.config/apikey/config.json"})):
             self.assertEqual(self.h.run_hook(*call).returncode, 2, call)
 
+    def test_broken_config_blocks_shell_commands_with_exit_2(self):
+        # Each of these used to crash the hook (exit 1 = allowed) or silently fall back to defaults
+        config_file = self.h.key_dir / "config.json"
+        broken = ['{"blocked_command_patterns": ["db-prod\\\\.example"],}',  # trailing comma
+                  json.dumps({"kube_prod_context_pattern": "a{4294967296}"}),
+                  json.dumps({"blocked_command_patterns": ["a{4294967296}"]}),
+                  "[" * 100000 + "]" * 100000,
+                  json.dumps({"prod_secrets_file": "/tmp/x\u0000y"}),
+                  '{"approval_phrase": "\\ud800 prod"}']
+        for text in broken:
+            config_file.write_text(text, encoding="utf-8")
+            for command in ("apikey run PROD_URL_X -- psql", "git status"):
+                r = self.h.run_hook("Bash", {"command": command})
+                self.assertEqual(r.returncode, 2, (text[:40], command, r.stderr[-300:]))
+                self.assertIn("--check-config", r.stderr)
+        self.h.approve()
+        self.assertEqual(self.h.run_hook("Bash", {"command": "git status"}).returncode, 2)
+        config_file.write_text("{}", encoding="utf-8")
+        self.assertEqual(self.h.run_hook("Bash", {"command": "git status"}).returncode, 0)
+
+    def test_config_change_is_blocked_even_when_approved(self):
+        self.h.approve()
+        config_file = str(self.h.key_dir / "config.json")
+        for call in (("Write", {"file_path": config_file, "content": '{"approval_window_minutes": 1440}'}),
+                     ("Bash", {"command": "echo {} > ~/.config/apikey/config.json"})):
+            r = self.h.run_hook(*call)
+            self.assertEqual(r.returncode, 2, call)
+        self.assertEqual([e["decision"] for e in self.h.access_log()], ["denied-always", "denied-always"])
+        # Everything else still opens with the approval
+        self.assertEqual(self.h.run_hook("Bash", {"command": "apikey run PROD_URL_X -- psql"}).returncode, 0)
+
+    def test_error_while_judging_is_treated_as_gated(self):
+        # expanduser raises RuntimeError for an unknown user; that used to crash the hook with exit 1 (= allow)
+        call = ("Write", {"file_path": "~no_such_user_zz/settings.json", "content": "{}"})
+        self.assertEqual(self.h.run_hook(*call).returncode, 2)
+        self.h.approve()
+        self.assertEqual(self.h.run_hook(*call).returncode, 0)
+
+    def test_deeply_nested_tool_input_is_blocked(self):
+        payload = ('{"tool_name": "mcp__x__run", "tool_input": {"command": "apikey run PROD_URL_X -- psql", '
+                   '"extra": ' + "[" * 5000 + "]" * 5000 + '}}')
+        r = subprocess.run([sys.executable, "-I", str(GATE)], input=payload, env=self.h.env,
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 2, r.stderr[-300:])
+
+    def test_mcp_terminal_tool_is_gated(self):
+        r = self.h.run_hook("mcp__terminal__run_in_terminal", {"command": "apikey run PROD_URL_X -- psql"})
+        self.assertEqual(r.returncode, 2)
+
     def test_typing_the_phrase_for_the_human_is_blocked_even_when_approved(self):
         self.h.approve()
         r = self.h.run_hook("Bash", {"command": "tmux send-keys -t main 'approve prod' Enter"})

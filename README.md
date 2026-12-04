@@ -58,7 +58,10 @@ Two independent checks, on purpose:
 
 1. **The hook** looks at what the agent is about to do: shell commands, file reads, searches and edits.
    It blocks anything that names a production secret, a production Kubernetes context, a pattern from your
-   config, or the gate's own files (so the agent cannot quietly edit the gate, its config or its log).
+   config, or the gate's own files (the scripts, the keys, the config and the log). Without your approval the
+   agent cannot touch them; with it, every touch is logged. Three things stay blocked even after you approve,
+   because only you may do them: typing the approval phrase for you, changing the config, and running any
+   shell command while the config has an error.
 2. **`apikey`** checks again right before decrypting. Production secrets live in a separate dotenvx file with
    their own private key. Even if a command slips past the hook, decryption still needs the approval.
 
@@ -146,10 +149,15 @@ Optional, in `~/.config/apikey/config.json` (the hook protects this file too):
 |---|---|---|
 | `secrets_file` | `~/.config/apikey/secrets.env` | everyday secrets (dotenvx) |
 | `prod_secrets_file` | `~/.config/apikey/secrets.prod.env` | production secrets; every name in it is gated |
-| `approval_phrase` | `approve prod` | any phrase, in any language (`批准 prod` works) |
-| `approval_window_minutes` | `30` | how long one approval lasts |
-| `kube_prod_context_pattern` | `prod` | regex for production kubectl / helm contexts; `null` turns the Kubernetes check off |
-| `blocked_command_patterns` | none | extra regexes that count as production (hostnames, cloud CLI calls) |
+| `approval_phrase` | `approve prod` | any phrase, in any language (`批准 prod` works); at least 4 characters (spaces not counted), so a stray "ok" never counts |
+| `approval_window_minutes` | `30` | how long one approval lasts (at most 1440) |
+| `kube_prod_context_pattern` | `prod` | regex for production kubectl / helm contexts, tried on the whole command and on each word; only `null` turns the Kubernetes check off |
+| `blocked_command_patterns` | none | extra regexes that count as production (hostnames, cloud CLI calls), tried on the whole command and on each `&&` / `;` / `\|` segment |
+
+If the file cannot be read, has a bad value or a misspelled key, or sets `prod_secrets_file` to a path other
+than the default that does not exist, the hook blocks every shell command until you fix it, so a typo cannot
+quietly switch part of the gate off. Keys starting with `_` (comments) or `$` (such as `$schema`) are ignored.
+Run `--check-config` after every edit; it lists the problems.
 
 The log is `~/.config/apikey/approval-log.jsonl`. Passwords, tokens and connection-string credentials in
 logged commands are masked; secret names are kept, so you can see what was used.
@@ -158,9 +166,27 @@ logged commands are masked; secret names are kept, so you can see what was used.
 
 - **New terminals look like you.** A tmux window or `ssh -t` session started by the agent has a terminal and no
   agent environment variables, so `apikey` treats it as you. The log records the tmux pane and ssh source.
-- **Approved means approved.** Within the window, `apikey run NAME -- printenv NAME` would print the value.
-- **Settings edits from the shell.** Editing `settings.json` with the Edit / Write tools is guarded; rewriting it
-  with `sed` or `jq` from the shell is not.
+- **Approved means approved.** Within the window, `apikey run NAME -- printenv NAME` would print the value, and
+  the agent may read the private keys, edit the gate's scripts or clear the log (each of those is logged first).
+  Only the config file is off limits after approval, and only when it is named: deleting or moving the whole
+  folder with an approval would take the config with it, and the gate falls back to its defaults.
+- **Settings edits.** Removing this hook's entry or adding `disableAllHooks` with the Edit / Write tools is
+  guarded. Changing the hook's `matcher` so it no longer fires, or rewriting the file with `sed` or `jq` from
+  the shell, is not.
+- **MCP tools** count as a shell when their input has a `command` string; one that takes its command under
+  another name is not checked.
+- **Starting claude** is recognised as the command word of a segment (also by full path, behind `env` / `sudo` /
+  `npx` / `time`, after `then` / `do`, inside `bash -c "..."` or a quoted argument such as
+  `tmux new-window "claude ..."`), and as a bare `claude` word anywhere in the command (`ssh host claude ...`),
+  not every way a program can be started. The other side of this: a commit message or `echo` text in which a
+  line or a `;` / `&&` / `|` part starts with `claude` and also contains the phrase is blocked too, even when
+  approved. Write such a message to a file and use `git commit -F`.
+- **Paths relative to a `cd`.** `cd ~/.config && tar cf k.tar apikey` or `cd ~/.local/bin && sed -i ... apikey`
+  is not recognised. (`apikey/config.json` and `./apikey/...` as words are, so in a project of your own with an
+  `apikey/` folder at its top, shell commands naming those files need approval.)
+- **Paths built by code.** The key folder is recognised as text in a command (`~/.config/apikey`,
+  `$XDG_CONFIG_HOME/apikey/config.json`, `apikey/prod-private.key`). A path assembled at run time, such as Python
+  `Path.home() / ".config" / "apikey"`, is not.
 - **A search with no path** is judged by its target, not by the session's working directory: a Grep without a
   path in a session started in your home folder is not blocked.
 - **Transcript format.** "Typed by the human" relies on Claude Code transcript fields (`origin.kind`, queued
