@@ -70,7 +70,7 @@ def load_config():
     if not CONFIG_FILE.exists():
         return {}
     try:
-        raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8-sig"))  # a BOM (Windows PowerShell 5.1) is fine
     except (OSError, ValueError) as e:
         die(f"cannot read {CONFIG_FILE} ({e.__class__.__name__}); fix it, then run "
             f"`python3 {APPROVAL_GATE} --check-config`")
@@ -116,7 +116,14 @@ def everyday_names():
 
 
 def prod_names():
-    return names_in(PROD_ENV_FILE) if PROD_ENV_FILE.is_file() else []
+    if PROD_ENV_FILE.is_file():
+        return names_in(PROD_ENV_FILE)
+    default = KEY_DIR / "secrets.prod.env"
+    if CONFIG.get("prod_secrets_file") and os.path.normcase(os.path.normpath(str(PROD_ENV_FILE))) != os.path.normcase(
+            os.path.normpath(str(default))):
+        # Set on purpose to another path but missing: most likely a typo (`apikey init --prod` creates it)
+        die(f"prod_secrets_file {PROD_ENV_FILE} does not exist (a typo? `apikey init --prod` creates it)")
+    return []
 
 
 def all_names():
@@ -147,11 +154,25 @@ def dotenvx_env(key_file):
 
 
 def run_dotenvx(args, env, timeout=60):
+    exe = dotenvx_exe()
     try:
-        return subprocess.run([dotenvx_exe(), *args], env=env, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run([exe, *args], env=env, capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as e:
         # The exception text can carry the whole argument list, values included: never print it
         die(f"dotenvx did not finish ({e.__class__.__name__})")
+    if r.returncode != 0 and "unknown option" in (r.stderr or ""):
+        die(f"{exe} does not know an option apikey uses: apikey needs dotenvx 2.x ({dotenvx_version(exe)} found; "
+            "https://dotenvx.com/docs/install)")
+    return r
+
+
+def dotenvx_version(exe):
+    try:
+        out = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown version"
+    m = re.search(r"\d+\.\d+[\w.+-]*", out or "")
+    return "version " + m.group(0) if m else "unknown version"
 
 
 # ---------------------------------------------------------------- production approval
@@ -174,7 +195,11 @@ def stream_is_console(stream):
     import ctypes
     import msvcrt
     mode = ctypes.c_uint32()
-    return bool(ctypes.windll.kernel32.GetConsoleMode(msvcrt.get_osfhandle(stream.fileno()), ctypes.byref(mode)))
+    try:
+        handle = ctypes.c_void_p(msvcrt.get_osfhandle(stream.fileno()))
+        return bool(ctypes.windll.kernel32.GetConsoleMode(handle, ctypes.byref(mode)))
+    except ctypes.ArgumentError:
+        return False
 
 
 def has_terminal():
@@ -507,4 +532,6 @@ def main(argv):
 
 
 if __name__ == "__main__":
+    # Messages in UTF-8 even when stderr is a pipe on Windows (cp1252 there): the approval phrase may be 批准 prod
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     sys.exit(main(sys.argv[1:]))

@@ -121,7 +121,7 @@ class FakeHome:
     def run_apikey(self, *args, extra=None, script=APIKEY):
         env = dict(self.env, **(extra or {}))
         return subprocess.run([sys.executable, "-B", str(script), *args], env=env, stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, timeout=60)
+                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
 
     def run_in_claude(self, *args):
         return self.run_apikey(*args, extra={"CLAUDE_CODE_SESSION_ID": SESSION_ID, "CLAUDECODE": "1"})
@@ -130,7 +130,7 @@ class FakeHome:
         payload = json.dumps({"session_id": SESSION_ID, "transcript_path": str(self.transcript),
                               "tool_name": tool_name, "tool_input": tool_input})
         return subprocess.run([sys.executable, "-I", str(self.home / ".claude" / "hooks" / GATE.name)],
-                              input=payload, env=self.env, capture_output=True, text=True, timeout=60)
+                              input=payload, env=self.env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
 
     def approve(self, minutes_ago=2, kind="human", text="approve prod", **extra):
         ts = (datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)).isoformat().replace("+00:00", "Z")
@@ -298,6 +298,28 @@ class ApikeyTest(unittest.TestCase):
         self.h.write_config({"secrets_file": str(elsewhere)})
         self.assertEqual(self.h.run_apikey("names").stdout.split(), ["ONLY_IN_REPO"])
 
+    def test_config_with_bom_is_read(self):
+        (self.h.key_dir / "config.json").write_text(json.dumps({"approval_window_minutes": 10}), encoding="utf-8-sig")
+        r = self.h.run_apikey("names")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_missing_custom_prod_file_is_reported(self):
+        self.h.write_config({"prod_secrets_file": str(self.h.tmp / "typo" / "secrets.prod.env")})
+        r = self.h.run_apikey("names")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("prod_secrets_file", r.stderr)
+
+    @unittest.skipIf(os.name == "nt", "the fake dotenvx is a shell script; Windows needs an .exe to run it directly")
+    def test_old_dotenvx_is_named(self):
+        old = self.h.tmp / "olddotenvx"
+        old.mkdir()
+        (old / "dotenvx").write_text("#!/bin/sh\nif [ \"$1\" = --version ]; then echo 1.71.2; exit 0; fi\n"
+                                     "echo \"error: unknown option '-ik'\" >&2\nexit 1\n", encoding="utf-8")
+        (old / "dotenvx").chmod(0o755)
+        r = self.h.run_apikey("get", "ALPHA_KEY", extra={"APIKEY_DOTENVX": str(old / "dotenvx")})
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("dotenvx 2.x (version 1.71.2 found", r.stderr)
+
     def test_broken_config_stops_apikey(self):
         (self.h.key_dir / "config.json").write_text("{not json", encoding="utf-8")
         r = self.h.run_apikey("names")
@@ -317,7 +339,7 @@ class ApikeyTest(unittest.TestCase):
         env = {k: v for k, v in self.h.env.items() if k != "APIKEY_DOTENVX"}
         env["PATH"] = str(wrong) + os.pathsep + os.environ.get("PATH", "")
         r = subprocess.run([sys.executable, "-B", str(APIKEY), "get", "ALPHA_KEY"], env=env,
-                           capture_output=True, text=True, timeout=30)
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
         self.assertEqual((r.returncode, r.stdout), (0, "alpha-value"), r.stderr)
 
     def test_rm_removes_only_that_name(self):
@@ -611,7 +633,7 @@ class HookTest(unittest.TestCase):
         payload = ('{"tool_name": "mcp__x__run", "tool_input": {"command": "apikey run PROD_URL_X -- psql", '
                    '"extra": ' + "[" * 5000 + "]" * 5000 + '}}')
         r = subprocess.run([sys.executable, "-I", str(GATE)], input=payload, env=self.h.env,
-                           capture_output=True, text=True, timeout=30)
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
         self.assertEqual(r.returncode, 2, r.stderr[-300:])
 
     def test_mcp_terminal_tool_is_gated(self):
@@ -626,12 +648,12 @@ class HookTest(unittest.TestCase):
 
     def test_bad_json_on_stdin_allows(self):
         r = subprocess.run([sys.executable, "-I", str(GATE)], input="not json", env=self.h.env,
-                           capture_output=True, text=True, timeout=30)
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
         self.assertEqual(r.returncode, 0)
 
     def test_self_test_passes(self):
         r = subprocess.run([sys.executable, "-I", str(GATE), "--self-test"], env=self.h.env,
-                           capture_output=True, text=True, timeout=60)
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
         self.assertEqual(r.returncode, 0, r.stdout)
 
 
@@ -641,7 +663,7 @@ def installed_dotenvx_major():
     if not path:
         return None
     try:
-        out = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=60).stdout
+        out = subprocess.run([path, "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60).stdout
     except (OSError, subprocess.SubprocessError):
         return None
     m = re.search(r"(\d+)\.\d+", out)
@@ -657,12 +679,12 @@ class RealDotenvxTest(unittest.TestCase):
         env = {k: v for k, v in h.env.items() if k != "APIKEY_DOTENVX"}
         env["APIKEY_DOTENVX"] = shutil.which("dotenvx")
         run = lambda *a: subprocess.run([sys.executable, "-B", str(APIKEY), *a], env=env,  # noqa: E731
-                                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+                                        stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
         r = run("init")
         self.assertEqual(r.returncode, 0, r.stderr)
         # Encrypt with only the public key in the file, the way someone would on a machine without the private key
         r = subprocess.run([env["APIKEY_DOTENVX"], "set", "DEMO_TOKEN", "-f", str(h.envfile), "--no-native", "--",
-                            "demo-$value"], env=dict(env, DOTENVX_NO_ARMOR="true"), capture_output=True, text=True,
+                            "demo-$value"], env=dict(env, DOTENVX_NO_ARMOR="true"), capture_output=True, text=True, encoding="utf-8", errors="replace",
                            timeout=120)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("demo-$value", h.envfile.read_text(encoding="utf-8"))
