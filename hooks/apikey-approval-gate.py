@@ -293,14 +293,18 @@ def parse_config(raw):
         # One whole line must be the phrase (optional trailing . or !); a question or a condition is not approval.
         "approval_line_re": re.compile(r"^" + WHITESPACE + "*" + any_phrase
                                        + r"[ \t\u3000。.!！\r]*$", re.IGNORECASE | re.MULTILINE),
-        "approval_phrase_re": re.compile(any_phrase, re.IGNORECASE),
+        # "approve production" is not the phrase: nothing word-like may follow it
+        "approval_phrase_re": re.compile(any_phrase + r"(?![A-Za-z0-9_-])", re.IGNORECASE),
         # Each phrase's first word as a whole word (ASCII word boundaries, so "ok" is not found in "tokens" and
         # "approve" not in a directory named approve-prod;
         # a CJK first word has none) and the whole phrase with spaces and quotes removed: either one in a
         # command that types into a terminal means typing the approval for the human.
-        "approval_first_token_re": re.compile(r"(?<![A-Za-z0-9_-])" + any_first_token + r"(?![A-Za-z0-9_-])",
+        "approval_first_token_re": re.compile(r"(?<![A-Za-z0-9_./\\-])" + any_first_token
+                                              + r"(?![A-Za-z0-9_./\\-])",
                                               re.IGNORECASE),
         "approval_phrases_compact": [compact_text(p) for p in phrases],
+        # "approve production": the phrase running on into a longer word; dropped before the spaces-removed comparison
+        "approval_phrase_longer_word_re": re.compile(any_phrase + r"[A-Za-z0-9_-]+", re.IGNORECASE),
         "errors": errors,
     }
 
@@ -712,7 +716,7 @@ def gated_reason(tool_name, tool_input, current_context=None, gated_names=None):
     if tool_name in SHELL_TOOLS or (tool_name.startswith("mcp__") and isinstance(command, str)):
         if not isinstance(command, str):
             return None, False
-        compact_command = compact_text(command)
+        compact_command = compact_text(cfg["approval_phrase_longer_word_re"].sub(" ", command))
         has_compact_phrase = any(c in compact_command for c in cfg["approval_phrases_compact"])
         names_phrase = cfg["approval_first_token_re"].search(command) or has_compact_phrase
         if names_phrase and (TYPE_FOR_HUMAN_RE.search(command) or (launches_claude(command) and (
@@ -1058,11 +1062,14 @@ def _self_test_with_config(expect, tmp):
     # starting claude with it, is always blocked
     for command in ("tmux send-keys -t s 'approve prod' Enter", "tmux send-keys -t s '批准 prod' Enter",
                     "tmux send-keys -t s '批准' ' prod' Enter", "claude '批准 prod'", "claude -p 'approve prod'",
-                    "tmux send-keys -t s '批' '准prod' Enter"):
+                    "tmux send-keys -t s '批' '准prod' Enter", "claude 'Approve PROD.'"):
         expect("default phrases typed for human " + command, gated_reason(
             "Bash", {"command": command}, current_context="", gated_names=[]), (REASON_TYPE_FOR_HUMAN, True))
     for command in ("cd ~/src/approve-prod && tmux send-keys -t s 'git status' Enter",
-                    "tmux send-keys -t s 'gh pr review 5 --approve' Enter", "cd ~/src/approve-prod && claude --resume"):
+                    "tmux send-keys -t s 'gh pr review 5 --approve' Enter", "cd ~/src/approve-prod && claude --resume",
+                    "cd ~/src/approve && tmux send-keys -t s 'git status' Enter",
+                    "tmux send-keys -t s 'curl localhost:8000/api/approve' Enter",
+                    "claude -p 'review and approve production deploy plan'", "claude '怎么批准 production 发布'"):
         expect("default phrases, ordinary command " + command, gated_reason(
             "Bash", {"command": command}, current_context="", gated_names=[]), (None, False))
     zh = parse_config({"approval_phrase": "批准 prod"})
