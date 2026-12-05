@@ -424,12 +424,21 @@ def fully_resolved_path(path_text):
         if not path.is_symlink():
             break
         link = os.readlink(path)
-        if link.startswith("\\\\?\\") and not link.startswith("\\\\?\\UNC\\"):
+        if link.startswith("\\\\?\\UNC\\"):
+            link = "\\\\" + link[8:]
+        elif link.startswith("\\\\?\\"):
             link = link[4:]
-        path = path.parent / link
+        # The folder first: Windows tidies a\..\ away before following a linked folder, the disk does not
+        path = path.parent.resolve() / link
+    # Up to the first part that exists (resolve() keeps short names and links as written in a missing part),
+    # then the missing parts back on
+    missing = []
+    while not path.exists() and not path.is_symlink() and path.parent != path:
+        missing.append(path.name)
+        path = path.parent
     path = path.resolve()
-    if not path.exists():
-        path = path.parent.resolve() / path.name
+    if missing:
+        path = Path(os.path.normpath(str(path.joinpath(*reversed(missing)))))
     return path
 
 
@@ -440,7 +449,7 @@ def resolved_key_dir_relation(path_text):
         return None
     try:
         target = fully_resolved_path(path_text)
-        folder = key_dir().resolve()
+        folder = fully_resolved_path(key_dir())
     except (OSError, ValueError, RuntimeError):
         return None
     # Compared without letter case: macOS and Windows disks usually ignore it, and resolve() keeps the case as
@@ -810,7 +819,6 @@ def describe(tool_name, tool_input):
 def hook_main():
     # utf-8-sig: Windows PowerShell pipes may prepend a BOM; failing to parse would mean "allow"
     sys.stdin.reconfigure(encoding="utf-8-sig", errors="replace")
-    sys.stderr.reconfigure(encoding="utf-8")
     try:
         data = json.load(sys.stdin)
     except ValueError:
@@ -1454,6 +1462,10 @@ def _self_test_with_config(expect, tmp):
 
 
 def main(argv):
+    # Output in UTF-8 even when it is a pipe on Windows (cp1252 there): --check-config prints the phrase 批准 prod
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     if argv[:1] == ["--self-test"]:
         return _self_test()
     if argv[:1] == ["--check-config"]:

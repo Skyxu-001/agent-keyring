@@ -72,6 +72,8 @@ FAKE = textwrap.dedent('''\
     if "-ik" in args:
         keep = args[args.index("-ik") + 1:]
         data = {k: v for k, v in data.items() if k in keep}
+    if os.environ.get("FAKE_DOTENVX_RAW_UTF8"):
+        sys.stdout.buffer.write(json.dumps(data, ensure_ascii=False).encode("utf-8")); sys.exit(0)
     sys.stdout.write(json.dumps(data))
 ''')
 
@@ -309,16 +311,43 @@ class ApikeyTest(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn("prod_secrets_file", r.stderr)
 
-    @unittest.skipIf(os.name == "nt", "the fake dotenvx is a shell script; Windows needs an .exe to run it directly")
     def test_old_dotenvx_is_named(self):
+        # What dotenvx 1.71.2 says: an unknown option on get, an unknown command on rm (del)
         old = self.h.tmp / "olddotenvx"
         old.mkdir()
-        (old / "dotenvx").write_text("#!/bin/sh\nif [ \"$1\" = --version ]; then echo 1.71.2; exit 0; fi\n"
-                                     "echo \"error: unknown option '-ik'\" >&2\nexit 1\n", encoding="utf-8")
+        (old / "dotenvx").write_text(
+            "#!/usr/bin/env python3\nimport sys\nif sys.argv[1:2] == ['--version']:\n    print('1.71.2'); sys.exit(0)\n"
+            "sys.stderr.write(\"error: unknown command 'del'\\n\" if sys.argv[1:2] == ['del'] else "
+            "\"error: unknown option '-ik'\\n\")\nsys.exit(1)\n", encoding="utf-8")
         (old / "dotenvx").chmod(0o755)
-        r = self.h.run_apikey("get", "ALPHA_KEY", extra={"APIKEY_DOTENVX": str(old / "dotenvx")})
-        self.assertEqual(r.returncode, 2)
-        self.assertIn("dotenvx 2.x (version 1.71.2 found", r.stderr)
+        exe = old / "dotenvx"
+        if os.name == "nt":
+            exe = old / "dotenvx.cmd"
+            exe.write_text(f'@"{sys.executable}" "%~dp0dotenvx" %*\r\n', encoding="utf-8")
+        for args in (("get", "ALPHA_KEY"), ("rm", "ALPHA_KEY")):
+            r = self.h.run_apikey(*args, extra={"APIKEY_DOTENVX": str(exe)})
+            self.assertEqual(r.returncode, 2, args)
+            self.assertIn("dotenvx 2.x (version 1.71.2 found", r.stderr, args)
+
+    def test_non_ascii_value_comes_back_unchanged(self):
+        # dotenvx writes UTF-8; on Windows the local code page would turn it into something else
+        value = "pässwörd-密码"
+        r = self.h.run_apikey("get", "ALPHA_KEY", extra={"FAKE_DOTENVX_JSON": json.dumps({"ALPHA_KEY": value}),
+                                                         "FAKE_DOTENVX_RAW_UTF8": "1"})
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, value), r.stderr)
+
+    def test_check_config_prints_the_chinese_phrase_into_a_pipe(self):
+        r = self.h.run_apikey("--check-config", script=self.h.home / ".claude" / "hooks" / GATE.name)
+        self.assertIn("批准 prod", r.stdout)
+        self.assertNotIn("Traceback", r.stderr)
+
+    def test_config_path_with_nul_or_folder_is_reported(self):
+        for bad in ("x\u0000y", str(self.h.tmp)):
+            self.h.write_config({"prod_secrets_file": bad})
+            r = self.h.run_apikey("names")
+            self.assertEqual(r.returncode, 2, bad)
+            self.assertIn("prod_secrets_file", r.stderr)
+            self.assertNotIn("Traceback", r.stderr)
 
     def test_broken_config_stops_apikey(self):
         (self.h.key_dir / "config.json").write_text("{not json", encoding="utf-8")

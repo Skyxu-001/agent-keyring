@@ -80,10 +80,18 @@ def load_config():
     if unknown:
         die(f"{CONFIG_FILE} has unknown keys: {', '.join(unknown)}")
     for key in ("secrets_file", "prod_secrets_file"):
-        if key in raw and (not isinstance(raw[key], str) or not raw[key].strip()):
+        if key in raw and (not isinstance(raw[key], str) or not raw[key].strip() or "\x00" in raw[key]):
             die(f"{CONFIG_FILE}: {key} must be a path")
+        if key in raw and Path(os.path.expanduser(raw[key])).is_dir():
+            die(f"{CONFIG_FILE}: {key} is a folder; it must name the secrets file")
     return raw
 
+
+# Messages and values in UTF-8 even when stdout / stderr is a pipe on Windows (cp1252 there): the approval phrase
+# may be 批准 prod, a value or a path may not be ASCII. Before load_config, which can already print.
+for _stream in (sys.stdout, sys.stderr):
+    if _stream is not None and hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
 
 CONFIG = load_config()
 ENV_FILE = Path(os.path.expanduser(CONFIG.get("secrets_file") or str(KEY_DIR / "secrets.env")))
@@ -118,6 +126,8 @@ def everyday_names():
 def prod_names():
     if PROD_ENV_FILE.is_file():
         return names_in(PROD_ENV_FILE)
+    if PROD_ENV_FILE.exists():
+        die(f"{PROD_ENV_FILE} is there but is not a file (a folder?); the production secrets file must be a file")
     default = KEY_DIR / "secrets.prod.env"
     if CONFIG.get("prod_secrets_file") and os.path.normcase(os.path.normpath(str(PROD_ENV_FILE))) != os.path.normcase(
             os.path.normpath(str(default))):
@@ -156,11 +166,14 @@ def dotenvx_env(key_file):
 def run_dotenvx(args, env, timeout=60):
     exe = dotenvx_exe()
     try:
-        r = subprocess.run([exe, *args], env=env, capture_output=True, text=True, timeout=timeout)
+        # dotenvx writes UTF-8; without encoding= Windows would decode a value with the local code page
+        r = subprocess.run([exe, *args], env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as e:
         # The exception text can carry the whole argument list, values included: never print it
         die(f"dotenvx did not finish ({e.__class__.__name__})")
-    if r.returncode != 0 and "unknown option" in (r.stderr or ""):
+    # dotenvx 1.x: "unknown option '-ik'" on get, "unknown command 'del'" on rm (checked with 1.71.2)
+    if r.returncode != 0 and ("unknown option" in (r.stderr or "") or "unknown command" in (r.stderr or "")):
         die(f"{exe} does not know an option apikey uses: apikey needs dotenvx 2.x ({dotenvx_version(exe)} found; "
             "https://dotenvx.com/docs/install)")
     return r
@@ -168,7 +181,8 @@ def run_dotenvx(args, env, timeout=60):
 
 def dotenvx_version(exe):
     try:
-        out = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=30).stdout
+        out = subprocess.run([exe, "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                             timeout=30).stdout
     except (OSError, subprocess.TimeoutExpired):
         return "unknown version"
     m = re.search(r"\d+\.\d+[\w.+-]*", out or "")
@@ -532,6 +546,4 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    # Messages in UTF-8 even when stderr is a pipe on Windows (cp1252 there): the approval phrase may be 批准 prod
-    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     sys.exit(main(sys.argv[1:]))
