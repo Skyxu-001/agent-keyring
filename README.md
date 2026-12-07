@@ -9,6 +9,8 @@ agent > apikey run PROD_DB_URL -- python3 count_signups.py      ✓ allowed (app
 agent > apikey run PROD_DB_URL -- python3 count_signups.py      ✗ blocked: ask the human first
 ```
 
+▶ 90-second demo: [YouTube (English)](https://www.youtube.com/watch?v=__ytmNExw50) · [Bilibili (中文)](https://www.bilibili.com/video/BV1nokmzZEL5)
+
 Two small, dependency-free Python scripts for [Claude Code](https://code.claude.com):
 
 - **`apikey`** keeps secrets encrypted with [dotenvx](https://dotenvx.com) and hands them to one command at a
